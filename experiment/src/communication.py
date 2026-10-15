@@ -23,6 +23,12 @@ from typing import Any, Dict, List, Optional
 import torch
 import torch.nn as nn
 
+# 是否保留 mailbox 磁盘缓存文件 (不删除).
+# 默认 False (原有行为: 聚合后清理旧版本, 有界磁盘占用).
+# 设为 "1"/"true" 时, release_model/clear_all 不再删除文件 — 用于运行环境存在
+# 文件删除保护 (批量删除拦截) 的场景; 缓存文件事后由使用者统一清理.
+MAILBOX_KEEP_FILES = str(os.environ.get("DFL_MAILBOX_KEEP_FILES", "")).strip().lower() in ("1", "true", "yes", "on")
+
 
 @dataclass
 class NeighborInfo:
@@ -58,7 +64,12 @@ class NeighborInfo:
         return model
 
     def release_model(self):
-        """删除磁盘上的模型文件, 释放磁盘空间."""
+        """删除磁盘上的模型文件, 释放磁盘空间.
+
+        DFL_MAILBOX_KEEP_FILES=1 时保留文件 (运行环境存在删除保护时使用).
+        """
+        if MAILBOX_KEEP_FILES:
+            return
         if self.model_path and os.path.exists(self.model_path):
             try:
                 os.remove(self.model_path)
@@ -202,9 +213,15 @@ class Mailbox:
         return valid
 
     def clear_all(self):
-        """清空所有缓存: 删除磁盘目录 + 清空内存 + 去重记录."""
+        """清空所有缓存: 删除磁盘目录 + 清空内存 + 去重记录.
+
+        DFL_MAILBOX_KEEP_FILES=1 时保留磁盘目录 (仅清空内存), 文件由使用者
+        事后统一清理.
+        """
         self._storage.clear()
         self._received_rounds.clear()
+        if MAILBOX_KEEP_FILES:
+            return
         if self._disk_ok and os.path.exists(self._cache_dir):
             try:
                 shutil.rmtree(self._cache_dir, ignore_errors=True)

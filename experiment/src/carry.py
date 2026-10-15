@@ -21,7 +21,7 @@ from src.client import AsyncDFLClient
 from src.communication import NeighborInfo
 from src.config_loader import resolve_method
 from src.data_loader import load_cifar10, dirichlet_partition, visualize_distribution, save_distribution_excel
-from src.link_quality import LinkQualityModel
+from src.link_quality import LinkQualityModel, GE_TRANSITION_PROB, DROP_PROB
 from src.logger import setup_carry_logger, setup_record_logger, setup_client_logger
 from src.models import init_model
 from src.record import Recorder
@@ -157,10 +157,11 @@ class AsyncDFLSimulator:
             with open(dspodfl_cfg_path, "r", encoding="utf-8") as f:
                 self._dspodfl_cfg = _yaml.safe_load(f)
             self.carry_logger.info(
-                f"算法: DSpodFL | client_activation={self._dspodfl_cfg.get('client_activation_mode', 'uniform')} | "
-                f"activation_prob={self._dspodfl_cfg.get('activation_prob', 0.8)} | "
-                f"link_mode={self._dspodfl_cfg.get('link_activation_mode', 'node_dependent')} | "
-                f"lr_schedule={self._dspodfl_cfg.get('lr_schedule', 'inverse')}",
+                f"算法: DSpodFL | client_activation={self._dspodfl_cfg.get('client_activation_mode', 'compute_aligned')} | "
+                f"d_base={self._dspodfl_cfg.get('d_base', 0.6)} | "
+                f"link_mode={self._dspodfl_cfg.get('link_activation_mode', 'link_quality')} | "
+                f"lr_schedule={self._dspodfl_cfg.get('lr_schedule', 'constant')} | "
+                f"local_epoch_max={self._dspodfl_cfg.get('max_local_epoch', 5)}",
                 extra={"tag": "算法选择"},
             )
 
@@ -226,6 +227,19 @@ class AsyncDFLSimulator:
             f"等级分布={level_dist}",
             extra={"tag": "链路质量"},
         )
+
+        # DSpodFL: 环境对齐摘要 (d_i 按算力, b_ij 按 GE 稳态成功率)
+        if self._dspodfl_enabled:
+            d_values = [c.get_dspodfl_prob_sgd() for c in self.clients]
+            b_values = [c.get_dspodfl_prob_aggr(-1) for c in self.clients]
+            self.carry_logger.info(
+                f"DSpodFL 环境对齐摘要 | d_i: min={min(d_values):.4f} max={max(d_values):.4f} "
+                f"mean={sum(d_values)/len(d_values):.4f} | "
+                f"b_ij: min={min(b_values):.4f} max={max(b_values):.4f} "
+                f"mean={sum(b_values)/len(b_values):.4f} | "
+                f"(d_min={min(d_values):.4f} 满足非凸条件 d_min>0; ρ̃ 随 b_ij 增大而减小)",
+                extra={"tag": "DSpodFL配置"},
+            )
 
         # 记录器 (传入 client_names 用于 Excel 列命名, 对齐 Energy_DFL)
         client_names = [Set_ClientName(i) for i in range(self.n)]
@@ -437,6 +451,14 @@ class AsyncDFLSimulator:
                 for j in neighbors_i:
                     neighbor_degrees[j] = len(self.cm.get_neighbors(j))
                 client.set_neighbor_degrees(neighbor_degrees, degree_i)
+                # 目标一 (环境对齐): link_quality 模式下, 从 GE 链路模型提取每条
+                # 链路的稳态成功率, 作为固定 b_ij 注入客户端 (仅初始化期, 事件流零改动)
+                link_mode = self._dspodfl_cfg.get("link_activation_mode", "link_quality")
+                if link_mode == "link_quality":
+                    link_probs = self._compute_dspodfl_link_probs(i)
+                    client.set_dspodfl_environment(link_probs=link_probs)
+                else:
+                    client.set_dspodfl_environment()
 
             # DFedSAM: 注入 SAM 配置
             if self._algorithm == "dfedsam" and self._sam_cfg is not None:
@@ -461,6 +483,33 @@ class AsyncDFLSimulator:
         levels = list(level_rate.keys())
         weights = list(level_rate.values())
         return random.choices(levels, weights=weights, k=self.n)
+
+    def _compute_dspodfl_link_probs(self, client_id: int) -> dict:
+        """计算客户端 client_id 到各邻居的 GE 稳态通信成功率 (目标一: b_ij 环境对齐).
+
+        与 link_quality.py 的 Gilbert-Elliott 模型严格同参:
+            b_ij = π_G·(1-ε_g) + (1-π_G)·(1-ε_b),  π_G = r/(p+r)
+        其中 (p, r) 取发送方 client_id 所在等级的 GE 转移概率, ε_g/ε_b 为
+        Good/Bad 状态丢包率. 该值是链路 (i,j) 单次传输的期望成功概率,
+        作为 DSpodFL 的固定链路激活概率 b_ij = E[v̂_ij(k)] 注入客户端,
+        使算法层通信频率与实验框架真实链路质量/丢失分布一致.
+
+        Args:
+            client_id: 发送方客户端 ID
+
+        Returns:
+            {neighbor_id: b_ij}
+        """
+        eps_g = DROP_PROB.get("good", 0.06)
+        eps_b = DROP_PROB.get("bad", 0.32)
+        link_probs = {}
+        for j in self.cm.get_neighbors(client_id):
+            level_i = self._client_levels[client_id]
+            p, r = GE_TRANSITION_PROB[level_i]
+            pi_good = r / (p + r + 1e-12)
+            b_ij = pi_good * (1.0 - eps_g) + (1.0 - pi_good) * (1.0 - eps_b)
+            link_probs[j] = float(min(1.0, max(1e-3, b_ij)))
+        return link_probs
 
     def _init_events(self):
         for i in range(self.n):

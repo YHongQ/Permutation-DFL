@@ -141,8 +141,15 @@ class AsyncDFLClient:
         self._v_ij_k: dict = {}  # 当前轮次链路活跃度 {neighbor_id: v̂_ij(k)}
         self._dspodfl_aggr: Optional[dict] = None  # 缓存的聚合结果 (state_dict)
         self._dspodfl_lr: float = lr  # DSpodFL 当前学习率 α(k)
-        self._dspodfl_max_grad_norm: float = 1.0  # 梯度裁剪阈值 (防止梯度爆炸)
+        self._dspodfl_max_grad_norm: float = 100.0  # 梯度安全裁剪阈值 (仅防数值爆炸)
         self._dspodfl_nan_detected: bool = False  # NaN检测标志
+        # 环境对齐的固定偶发概率 (目标一):
+        #   d_i: 按客户端算力等级一次性确定 (compute_aligned 模式)
+        #   b_ij: 按 GE 链路稳态成功率逐链路注入 (link_quality 模式)
+        self._dspodfl_d_i: Optional[float] = None      # 固定客户端激活概率 d_i
+        self._dspodfl_b_ij: dict = {}                  # 固定链路激活概率 {neighbor_id: b_ij}
+        self._local_epochs_k: int = 0                  # 本轮决策的本地 epoch 数 E_i(k) ∈ {0..max}
+        self._last_grad_norm: float = 0.0              # 上轮整 epoch 漂移的 L2 范数 (日志)
 
         # DFedSAM (可选, 由 carry 注入; None=未启用)
         self._sam_enabled = False
@@ -272,19 +279,58 @@ class AsyncDFLClient:
         self._dspodfl_enabled = enabled
         self._dspodfl_cfg = dspodfl_cfg
         if enabled:
-            # 读取梯度裁剪阈值 (防止梯度爆炸)
-            self._dspodfl_max_grad_norm = float(dspodfl_cfg.get("max_grad_norm", 1.0))
+            # 读取梯度安全裁剪阈值 (仅防数值爆炸, 正常训练远低于该值)
+            self._dspodfl_max_grad_norm = float(dspodfl_cfg.get("max_grad_norm", 100.0))
             self.logger.info(
                 f"DSpodFL 已启用 | client_activation={dspodfl_cfg.get('client_activation_mode', 'uniform')} | "
-                f"activation_prob={dspodfl_cfg.get('activation_prob', 0.8)} | "
-                f"link_mode={dspodfl_cfg.get('link_activation_mode', 'node_dependent')} | "
-                f"lr_schedule={dspodfl_cfg.get('lr_schedule', 'inverse')} | "
-                f"lr_beta={dspodfl_cfg.get('lr_beta', 0.5)} | "
+                f"d_base={dspodfl_cfg.get('d_base', 0.6)} | "
+                f"link_mode={dspodfl_cfg.get('link_activation_mode', 'independent')} | "
+                f"lr_schedule={dspodfl_cfg.get('lr_schedule', 'constant')} | "
+                f"local_epoch={dspodfl_cfg.get('local_epoch_mode', 'uniform')}/"
+                f"max={dspodfl_cfg.get('max_local_epoch', 5)} | "
                 f"max_grad_norm={self._dspodfl_max_grad_norm}",
                 extra={"tag": "DSpodFL配置"},
             )
         else:
             self.logger.info("DSpodFL 已关闭", extra={"tag": "DSpodFL配置"})
+
+    def set_dspodfl_environment(self, link_probs: dict = None):
+        """注入环境对齐的固定偶发概率 (目标一, 由 carry 在初始化期调用).
+
+        - compute_aligned 模式: 客户端依据自身算力 (设备频率×异构因子) 自行
+          计算并固定 d_i, 无需外部注入;
+        - link_quality 模式: 由 carry 从 LinkQualityModel 提取每条链路的
+          GE 稳态成功率, 逐链路注入为固定 b_ij.
+
+        Args:
+            link_probs: {neighbor_id: b_ij} 固定链路激活概率 (link_quality 模式)
+        """
+        if link_probs:
+            self._dspodfl_b_ij = {int(j): float(p) for j, p in link_probs.items()}
+        self._ensure_dspodfl_d_i()
+        self.logger.info(
+            f"DSpodFL 环境对齐 | d_i={self._dspodfl_d_i:.4f} (compute_aligned) | "
+            f"b_ij={ {j: round(p, 4) for j, p in sorted(self._dspodfl_b_ij.items())} }",
+            extra={"tag": "DSpodFL配置"},
+        )
+
+    def _ensure_dspodfl_d_i(self) -> float:
+        """compute_aligned 模式: 按算力等级一次性确定并固定 d_i.
+
+        d_i = d_base + (1-d_base)·clip((f_i - f_Low)/(f_High - f_Low), 0, 1),
+        f_i = 设备频率 × 个体异构因子. 算力越强参与概率越高;
+        d_base=0.6 时 d_i ∈ [0.6, 1.0] (d_min=0.6, 满足非凸条件 d_min>0).
+        """
+        if self._dspodfl_d_i is not None:
+            return self._dspodfl_d_i
+        cfg = self._dspodfl_cfg or {}
+        d_base = float(cfg.get("d_base", 0.6))
+        f_low = get_device_frequency("Low")
+        f_high = get_device_frequency("High")
+        f_i = self._device_frequency * self._heterogeneity_factor
+        ratio = 0.0 if f_high <= f_low else (f_i - f_low) / (f_high - f_low)
+        self._dspodfl_d_i = float(min(1.0, max(d_base, d_base + (1.0 - d_base) * min(1.0, max(0.0, ratio)))))
+        return self._dspodfl_d_i
 
     def set_neighbor_degrees(self, neighbor_degrees: dict, degree_i: int):
         """设置邻居度数信息 (由 carry 注入, 用于 Metropolis-Hastings 权重)."""
@@ -297,16 +343,21 @@ class AsyncDFLClient:
         )
 
     def get_dspodfl_prob_sgd(self) -> float:
-        """获取 DSpodFL 客户端激活概率 p_i (用于归一化时间计算).
+        """获取 DSpodFL 客户端激活概率 d_i (用于归一化时间计算).
 
         Returns:
-            prob_sgd: P(v_i(k) = 1), 即客户端本地计算激活概率
+            d_i: P(v_i(k) = 1), 即客户端本地计算激活概率.
+                 compute_aligned 模式返回按算力固定的 d_i; 其余模式返回
+                 配置/本轮采样值.
         """
         if not self._dspodfl_enabled or self._dspodfl_cfg is None:
             return 1.0
 
         activation_mode = self._dspodfl_cfg.get("client_activation_mode", "uniform")
-        if activation_mode == "heterogeneous":
+        if activation_mode == "compute_aligned":
+            # 环境对齐模式: 返回按算力等级固定的 d_i
+            return self._ensure_dspodfl_d_i()
+        elif activation_mode == "heterogeneous":
             # 异构模式: 返回当前客户端的激活概率 (采样时保存)
             return getattr(self, "_prob_sgd_i", 0.8)
         else:
@@ -314,23 +365,29 @@ class AsyncDFLClient:
             return self._dspodfl_cfg.get("activation_prob", 0.8)
 
     def get_dspodfl_prob_aggr(self, neighbor_id: int) -> float:
-        """获取 DSpodFL 链路激活概率 p̂_ij (用于归一化传输时间计算).
+        """获取 DSpodFL 链路激活概率 b_ij (用于归一化传输时间计算).
 
         Args:
-            neighbor_id: 邻居客户端 ID
+            neighbor_id: 邻居客户端 ID (传 -1 表示取所有已注入链路的平均值)
 
         Returns:
-            prob_aggr: P(v̂_ij(k) = 1), 即链路激活概率
+            b_ij: P(v̂_ij(k) = 1), 即链路激活概率
         """
         if not self._dspodfl_enabled or self._dspodfl_cfg is None:
             return 1.0
 
         link_mode = self._dspodfl_cfg.get("link_activation_mode", "independent")
-        if link_mode == "node_dependent":
-            # 节点相关模式: p̂_ij = p_i * p_j
+        if link_mode == "link_quality":
+            # 环境对齐模式: 返回按 GE 稳态成功率注入的固定 b_ij
+            if neighbor_id is not None and int(neighbor_id) >= 0 and int(neighbor_id) in self._dspodfl_b_ij:
+                return self._dspodfl_b_ij[int(neighbor_id)]
+            if self._dspodfl_b_ij:
+                return float(np.mean(list(self._dspodfl_b_ij.values())))
+            return self._dspodfl_cfg.get("link_activation_prob", 0.7)
+        elif link_mode == "node_dependent":
+            # 节点相关模式: b_ij = d_i * d_j
             prob_i = self.get_dspodfl_prob_sgd()
-            # 邻居概率 (简化处理, 使用相同分布)
-            prob_j = prob_i  # 假设同分布
+            prob_j = prob_i  # 简化处理, 假设同分布
             return prob_i * prob_j
         else:
             # 独立链路模式
@@ -453,12 +510,18 @@ class AsyncDFLClient:
 
     # ---------- DSpodFL 偶发性采样 ----------
     def sample_sporadic_indicators(self, neighbors: list):
-        """采样双偶发性指示变量 v_i(k) 和 {v̂_ij(k)}.
+        """采样双偶发性指示变量 v_i(k) 和 {v̂_ij(k)}, 以及本地 epoch 数决策 E_i(k).
 
-        参考论文实现:
-          - v_i(k) ~ Bernoulli(p_i), p_i 为客户端激活概率
-          - v̂_ij(k) = u_i(k) · u_j(k) (节点相关模式)
-          - 或 v̂_ij(k) ~ Bernoulli(p̂_ij) (独立链路模式)
+        论文结构 (Def 4.6 / Assumption 4.3):
+          - v_i(k) ~ Bernoulli(d_i), d_i 为客户端激活概率
+          - v̂_ij(k) ~ Bernoulli(b_ij), b_ij 为链路激活概率
+          - 各变量跨客户端/跨链路独立 (uncorrelated)
+        环境对齐 (目标一):
+          - compute_aligned: d_i 按客户端算力等级一次性确定并固定
+          - link_quality: b_ij 按 GE 链路稳态成功率逐链路注入并固定
+        本地 epoch 粒度 (目标二):
+          - v_i(k)=1 时采样 E_i(k) ∈ {local_epoch_min..max_local_epoch} (上限 5),
+            作为本轮本地训练的 epoch 数; E_i(k)=0 表示本轮不参与本地计算.
 
         Args:
             neighbors: 邻居 ID 列表
@@ -467,30 +530,58 @@ class AsyncDFLClient:
             self._v_i_k = 1
             self._v_ij_k = {j: 1 for j in neighbors}
             self._prob_sgd_i = 1.0
+            self._local_epochs_k = self._num_local_epoch
             return
 
         cfg = self._dspodfl_cfg
         rng = self._sporadic_rng
 
-        # === 采样 v_i(k): 客户端活跃度 ===
+        # === 采样 v_i(k): 客户端活跃度 (概率 d_i) ===
         activation_mode = cfg.get("client_activation_mode", "uniform")
-        if activation_mode == "heterogeneous":
-            # 异构模式: 每个客户端独立采样激活概率
-            p_i = rng.uniform(
+        if activation_mode == "compute_aligned":
+            # 环境对齐: 按算力等级固定的 d_i (不随轮次重采样)
+            d_i = self._ensure_dspodfl_d_i()
+        elif activation_mode == "heterogeneous":
+            # 论文原设定: 每轮独立重采样激活概率
+            d_i = rng.uniform(
                 cfg.get("activation_prob_min", 0.5),
                 cfg.get("activation_prob_max", 0.9),
             )
+        elif activation_mode == "beta":
+            # 论文原设定: Beta(alpha, beta)
+            alpha, beta = cfg.get("prob_sgd_dist_params", (0.5, 0.5))
+            d_i = float(rng.beta(alpha, beta))
         else:
             # 统一模式: 所有客户端使用相同激活概率
-            p_i = cfg.get("activation_prob", 0.8)
-        self._v_i_k = int(rng.random() < p_i)
-        self._prob_sgd_i = p_i  # 保存概率值供归一化时间计算使用
+            d_i = cfg.get("activation_prob", 0.8)
+        self._v_i_k = int(rng.random() < d_i)
+        self._prob_sgd_i = d_i  # 保存概率值供归一化时间计算使用
 
-        # === 采样 {v̂_ij(k)}: 链路活跃度 ===
+        # === 本地 epoch 粒度决策 E_i(k) (目标二) ===
+        # v_i(k)=1 时本轮执行 E_i(k) ∈ {min..max} 个 local_epoch;
+        # 上限同时受 max_local_epoch (默认 5) 与 client.num_local_epoch 约束.
+        if self._v_i_k == 1:
+            e_max = int(cfg.get("max_local_epoch", 5))
+            e_max = max(1, min(e_max, self._num_local_epoch))
+            e_min = max(1, min(int(cfg.get("local_epoch_min", 1)), e_max))
+            if cfg.get("local_epoch_mode", "uniform") == "full":
+                self._local_epochs_k = e_max
+            else:
+                self._local_epochs_k = int(rng.integers(e_min, e_max + 1))
+        else:
+            self._local_epochs_k = 0
+
+        # === 采样 {v̂_ij(k)}: 链路活跃度 (概率 b_ij) ===
         link_mode = cfg.get("link_activation_mode", "independent")
         self._v_ij_k = {}
 
-        if link_mode == "node_dependent":
+        if link_mode == "link_quality":
+            # 环境对齐: 使用按 GE 稳态成功率注入的固定 b_ij
+            default_b = cfg.get("link_activation_prob", 0.7)
+            for j in neighbors:
+                b_ij = self._dspodfl_b_ij.get(j, default_b)
+                self._v_ij_k[j] = int(rng.random() < b_ij)
+        elif link_mode == "node_dependent":
             # 节点相关模式: v̂_ij(k) = u_i(k) · u_j(k)
             # u_i(k) 已由 v_i(k) 决定 (客户端活跃则链路可能活跃)
             u_i = self._v_i_k
@@ -502,7 +593,7 @@ class AsyncDFLClient:
                         cfg.get("activation_prob_max", 0.9),
                     )
                 else:
-                    p_j = p_i
+                    p_j = d_i
                 u_j = int(rng.random() < p_j)
                 self._v_ij_k[j] = u_i * u_j
         else:
@@ -514,7 +605,8 @@ class AsyncDFLClient:
         if cfg.get("log", {}).get("verbose", True):
             active_links = sum(1 for v in self._v_ij_k.values() if v == 1)
             self.logger.info(
-                f"DSpodFL 偶采样 | v_i(k)={self._v_i_k} (p_i={p_i:.2f}) | "
+                f"DSpodFL 偶采样 | v_i(k)={self._v_i_k} (d_i={d_i:.2f}) | "
+                f"E_i(k)={self._local_epochs_k} | "
                 f"活跃链路={active_links}/{len(neighbors)}",
                 extra={"tag": "DSpodFL偶发性"},
             )
@@ -540,9 +632,10 @@ class AsyncDFLClient:
     def compute_dspodfl_lr(self) -> float:
         """计算 DSpodFL 当前学习率 α(k).
 
-        调度策略:
-          - "constant": α(k) = lr
-          - "inverse": α(k) = lr / (k+1)^beta
+        调度策略 (论文 Prop 4.10 / Sec 4.4):
+          - "constant": α(k) = lr (默认, 常步长满足 Prop 4.10 约束时获几何
+            收敛率 O(ρ(Φ)^K), 与 DFedAvg 对齐, 保证"模拟时间-准确率"快速收敛)
+          - "inverse": α(k) = lr / (k+1)^beta (递减步长, 零最优性 gap)
         """
         if not self._dspodfl_enabled or self._dspodfl_cfg is None:
             return self._lr
@@ -555,6 +648,18 @@ class AsyncDFLClient:
         else:
             self._dspodfl_lr = self._lr
         return self._dspodfl_lr
+
+    def _apply_dspodfl_lr(self):
+        """将 DSpodFL 当前学习率 α(k) 写入 optimizer (修复调度死代码).
+
+        在 train() 构建/复用 optimizer 后调用; constant 模式下 α(k)=lr,
+        与 DFedAvg 完全一致, 无需改动 param_groups.
+        """
+        if not self._dspodfl_enabled or self._optimizer is None:
+            return
+        alpha_k = self.compute_dspodfl_lr()
+        for param_group in self._optimizer.param_groups:
+            param_group["lr"] = alpha_k
 
     # ---------- DSpodFL 聚合与更新 ----------
     def dspodfl_avg(self):
@@ -723,9 +828,10 @@ class AsyncDFLClient:
             torch.cuda.empty_cache()
 
         self.logger.info(
-            f"DSpodFL 更新完成 | v_i(k)={self._v_i_k} | "
+            f"DSpodFL 更新完成 | v_i(k)={self._v_i_k} | E_i(k)={self._local_epochs_k} | "
             f"aggr={'有' if self._dspodfl_aggr is not None else '无'} | "
-            f"grad={'有' if self._v_i_k == 1 and gradient_state is not None else '无'}",
+            f"grad={'有' if self._v_i_k == 1 and gradient_state is not None else '无'} | "
+            f"grad_norm={self._last_grad_norm:.4f}",
             extra={"tag": "DSpodFL更新"},
         )
 
@@ -767,23 +873,37 @@ class AsyncDFLClient:
         return max(1, ratios["D"])
 
     def simulate_train_time(self) -> float:
+        """估算本轮本地训练时间 (FLOPs 口径, 与 DFedAvg 等算法一致).
+
+        DSpodFL 启用时 R 取本轮实际决策的本地 epoch 数 E_i(k) (v_i(k)=1 时
+        E_i(k)∈{1..5}, v_i(k)=0 时由调用方直接置 0); 其余算法 R=num_local_epoch.
+        公式 T = D×R×C/f_i 本身不变.
+        """
         num_samples = self.get_real_trainset_size()
-        if num_samples > 0:
+        # DSpodFL: 使用本轮决策的 epoch 数 (目标二), 未启用时用配置的全量 epoch 数
+        if self._dspodfl_enabled:
+            num_epochs = self._local_epochs_k if self._v_i_k == 1 else 0
+        else:
+            num_epochs = self._num_local_epoch
+        if num_samples > 0 and num_epochs > 0:
             t = estimate_compute_time(
                 model_name=self._model_name,
                 num_samples=num_samples,
-                num_epochs=self._num_local_epoch,
+                num_epochs=num_epochs,
                 compute_level=self._compute_level,
                 heterogeneity_factor=self._heterogeneity_factor,
             )
             self.logger.info(
                 f"训练时间估算 | N={num_samples} (子集={self._subset_constructor is not None}) | "
-                f"E={self._num_local_epoch} | f={self._device_frequency/1e9:.2f}GHz | "
+                f"E={num_epochs} (dspodfl={self._dspodfl_enabled}) | "
+                f"f={self._device_frequency/1e9:.2f}GHz | "
                 f"hetero={self._heterogeneity_factor:.4f} | T={t:.4f}s",
                 extra={"tag": "训练时间"},
             )
             return t
-        return float(np.random.normal(self._train_time_mean, self._train_time_std))
+        if num_samples <= 0:
+            return float(np.random.normal(self._train_time_mean, self._train_time_std))
+        return 0.0
 
     # ---------- 训练 ----------
     def train(self, test_mode: bool = False, return_gradient: bool = False):
@@ -818,12 +938,20 @@ class AsyncDFLClient:
                 return 0.0, None
             return 0.0
 
+        # DSpodFL: 本轮实际执行的本地 epoch 数 E_i(k) (目标二).
+        # v_i(k)=1 时 E_i(k)∈{1..5} 由偶发性采样决策; 未启用 DSpodFL 时为全量
+        # num_local_epoch (与 DFedAvg 等算法一致).
+        local_epochs = (self._local_epochs_k
+                        if self._dspodfl_enabled and self._v_i_k == 1
+                        else self._num_local_epoch)
+
         self.logger.info(
-            f"开始第{self._communication_round}轮本地训练 (epoch={self._num_local_epoch})",
+            f"开始第{self._communication_round}轮本地训练 "
+            f"(epoch={local_epochs}, dspodfl={self._dspodfl_enabled})",
             extra={"tag": "本地训练"},
         )
 
-        # DSpodFL: 保存训练前模型状态 (用于计算梯度)
+        # DSpodFL: 保存训练前模型状态 (用于计算整 epoch 漂移梯度)
         if self._dspodfl_enabled:
             self._pre_train_state = {
                 key: val.clone().cpu()
@@ -853,6 +981,10 @@ class AsyncDFLClient:
         if self._optimizer is None:
             self._optimizer = torch.optim.SGD(
                 self._model.parameters(), lr=self._lr, momentum=self._momentum)
+        # DSpodFL: 应用当前学习率 α(k) (修复 inverse 调度死代码; constant 模式
+        # 下 α(k)=lr, 与 DFedAvg 完全一致)
+        if self._dspodfl_enabled:
+            self._apply_dspodfl_lr()
         loss_fn = nn.CrossEntropyLoss()
         epoch_losses = []
 
@@ -906,7 +1038,7 @@ class AsyncDFLClient:
                 subset_dataset, batch_size=self._batch_size, shuffle=True,
                 collate_fn=lambda batch: collate_subset(batch, self._trainset, self._device),
                 num_workers=0)
-            for ep in range(self._num_local_epoch):
+            for ep in range(local_epochs):
                 for real_x, real_y in loader:
                     if real_x.size(0) == 0:
                         continue
@@ -929,7 +1061,7 @@ class AsyncDFLClient:
             loader = DataLoader(
                 self._trainset, batch_size=self._batch_size, shuffle=True,
             )
-            for ep in range(self._num_local_epoch):
+            for ep in range(local_epochs):
                 for x, y in loader:
                     x, y = x.to(self._device), y.to(self._device)
                     if self._sam_enabled and self._sam_minimizer is not None:
@@ -959,32 +1091,46 @@ class AsyncDFLClient:
                 for param_group in self._optimizer.param_groups:
                     param_group["lr"] = new_lr
 
-        # DSpodFL: 计算梯度 g_i(k) = θ_before - θ_after
-        # 参考论文实现: gradient = param.data - param2.data (原始权重差, 不除以 lr)
-        # 更新方程: θ_i(k+1) = θ_i(k) + aggr_i - α(k)·g_i(k)·v_i(k)
-        #
-        # 注意: 参考实现使用单batch SGD计算梯度，而当前实现使用多epoch全量训练。
-        # 为保持梯度幅度一致，需要将梯度归一化 (除以 num_local_epoch)。
+        # DSpodFL: 计算梯度 g_i(k) = θ_before - θ_after (整 epoch 漂移)
+        # 口径说明 (目标二):
+        #   - 与官方参考实现 Agent.py 同口径: gradient = param.data - param2.data,
+        #     即本地训练前后的参数差 (已包含学习率 α 与动量效应);
+        #   - 本地 epoch 粒度下, 该差值就是"客户端本轮 E_i(k) 个本地 epoch 相对
+        #     轮初模型的整 epoch 漂移", 直接作为 Eq.(2) 中的 g_i(k)·v_i(k) 项,
+        #     不再除以 epoch 数 (旧版 /num_local_epoch + L2≤1.0 裁剪会把有效
+        #     学习率压低约两个数量级, 是收敛变慢的主因之一);
+        #   - max_grad_norm (默认 100) 仅作数值安全阀, 正常训练远低于该值.
+        # 更新方程: θ_i(k+1) = θ_i(k) + aggr_i - g_i(k)·v_i(k)
         gradient_state = None
         if return_gradient and self._dspodfl_enabled:
             gradient_state = {}
             post_train_state = self._model.state_dict()
-            # 梯度归一化因子: 将多epoch梯度转换为单epoch等效梯度
-            grad_normalization_factor = max(self._num_local_epoch, 1)
+            total_norm_sq = 0.0
             for key in self._pre_train_state.keys():
                 grad = (self._pre_train_state[key].float().to(self._device) -
                         post_train_state[key].float().to(self._device))
-                # 归一化梯度 + 梯度裁剪 (防止梯度爆炸)
-                grad = grad / grad_normalization_factor
-                grad = self._clip_gradient(grad, self._dspodfl_max_grad_norm)
+                total_norm_sq += float(torch.sum(grad * grad))
                 gradient_state[key] = grad.cpu()
+            self._last_grad_norm = total_norm_sq ** 0.5
+            # 数值安全阀: 仅在漂移整体范数异常 (数值爆炸) 时按比例缩放
+            if self._last_grad_norm > self._dspodfl_max_grad_norm:
+                scale = self._dspodfl_max_grad_norm / (self._last_grad_norm + 1e-12)
+                self.logger.warning(
+                    f"[DSpodFL] 整 epoch 漂移范数 {self._last_grad_norm:.4f} 超过安全阈值 "
+                    f"{self._dspodfl_max_grad_norm}, 按比例缩放 scale={scale:.6f}",
+                    extra={"tag": "DSpodFL更新"},
+                )
+                for key in gradient_state:
+                    gradient_state[key] = gradient_state[key] * scale
+                self._last_grad_norm = self._dspodfl_max_grad_norm
 
         # 训练完成后将模型移回 CPU, 释放 GPU 显存
         self._model.cpu()
         if self._device.type == "cuda":
             torch.cuda.empty_cache()
         self.logger.info(
-            f"完成第{self._communication_round}轮训练 | avg_loss={avg:.4f}",
+            f"完成第{self._communication_round}轮训练 | avg_loss={avg:.4f} | "
+            f"E={local_epochs} | grad_norm={self._last_grad_norm:.4f}",
             extra={"tag": "本地训练"},
         )
 
@@ -997,7 +1143,7 @@ class AsyncDFLClient:
             return 0.0
         self._model.to(self._device)
         self._model.eval()
-        loader = DataLoader(self._testset, batch_size=3000, shuffle=False)
+        loader = DataLoader(self._testset, batch_size=10000, shuffle=False)
         correct = 0
         with torch.no_grad():
             for x, y in loader:

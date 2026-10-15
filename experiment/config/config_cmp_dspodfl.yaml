@@ -1,0 +1,55 @@
+# ======================================================================
+# 对比实验: DSpodFL (算法层优化后) — 与 config_cmp_dfedavg.yaml 严格同参数,
+# 仅 algorithm 不同; method.name="none" (不使用 subset/pan 对齐手段).
+# ======================================================================
+# DSpodFL 细节参数见 config/config_dspodfl.yaml:
+#   d_i: compute_aligned (按算力等级固定, d_i∈[0.6,1.0])
+#   b_ij: link_quality (按 GE 稳态成功率固定, ≈0.784/0.836/0.884)
+#   E_i(k)~U{1..5} 本地 epoch 粒度; 整 epoch 漂移梯度; 常学习率 α=0.01
+# 运行: python run_experiment.py --config config/config_cmp_dspodfl.yaml
+
+system:
+  num_client: 10
+  num_local_class: -1
+  non_iid_alpha: 0.5
+  dataset: "CIFAR10"
+  model: "AlexCifarNet"
+  i_seed: 1114
+  num_round: 20
+  deadline_hours: 0
+  res_root: "results"
+  connected_matrix_density: 0.2
+  record_train_finish_interval: 5
+  device: "cuda:1"
+  data_dir: "/mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/Code11/data"
+  topology_type: "exp"
+  Compute_LevelRate: {"Low": 0.2, "Medium": 0.5, "High": 0.3}
+
+client:
+  lr: 0.01
+  batch_size: 128
+  num_local_epoch: 5
+  momentum: 0.9
+  aggregation_weight: "total"
+
+experiment:
+  test_mode: false
+  shared_init: false
+
+client_level_ratio:
+  Low: 0.3
+  Medium: 0.5
+  High: 0.2
+
+analysis:
+  barrier: false
+  align: false
+
+subset_construct:
+  enabled: false
+pan:
+  enabled: false
+method:
+  name: "none"
+
+algorithm: "dspodfl"

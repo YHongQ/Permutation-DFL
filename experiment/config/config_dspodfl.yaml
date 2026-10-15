@@ -5,15 +5,22 @@
 # 设为 "dspodfl" 时启用, 细节参数全部在此文件中定义.
 # 实验结束时本配置会随结果一起输出.
 #
-# 核心机制 (参考: https://github.com/xxx/DSpodFL):
+# 核心机制 (参考论文: Zehtabi et al., ICLR 2025, arXiv:2402.03448):
 #   双偶发性指示变量:
 #     v_i(k) ∈ {0,1}: 客户端 i 在第 k 轮是否执行本地 SGD 计算
 #     v̂_ij(k) ∈ {0,1}: 链路 (i,j) 在第 k 轮是否激活用于通信
-#   统一更新方程:
-#     θ_i(k+1) = θ_i(k) + Σ r_ij·(θ_j(k) - θ_i(k))·v̂_ij(k) - g_i(k)·v_i(k)
-#      - 梯度 g_i(k) = θ_before - θ_after (已包含学习率影响)
-#    Metropolis-Hastings 混合权重:
-#     r_ij = 1 / (1 + max{|N_i|, |N_j|})
+#   统一更新方程 (论文 Eq.(2)):
+#     θ_i(k+1) = θ_i(k) + Σ_j r_ij·(θ_j(k) - θ_i(k))·v̂_ij(k) - α(k)·g_i(k)·v_i(k)
+#      - r_ij = 1 / (1 + max{|N_i|, |N_j|})  (Metropolis-Hastings, 论文 Algorithm 1)
+#      - g_i(k) = θ_before - θ_after (整 epoch 漂移, 已包含学习率与动量影响)
+#   本实现的关键设定 (算法层对齐真实异构环境):
+#     - d_i = E[v_i(k)] 按客户端算力等级一次性确定并固定 (compute_aligned),
+#       而非论文式 Beta(0.5,0.5)/均匀假设或每轮重采样;
+#     - b_ij = E[v̂_ij(k)] 按 Gilbert-Elliott 链路稳态成功率一次性确定并固定
+#       (link_quality), 与实验框架真实链路质量/丢失分布对齐;
+#     - 偶发性决策的粒度是"本地 epoch 数": v_i(k)=1 时客户端本轮执行
+#       E_i(k) ∈ {1..max_local_epoch} 个 local_epoch (上限 5), 用以缩短
+#       各客户端与全局模型的偏差分歧 (本地漂移).
 #
 # 时间模型 (归一化单位, 参考论文实现):
 #    processing_time = v_i(k) / p_i
@@ -23,23 +30,35 @@
 # 注意: 当 DSpodFL 启用时, v̂_ij(k) 是唯一的通信门控机制,
 #       Gilbert-Elliott 模型仅用于计算传输延迟, 不用于丢包决策.
 
-# --- 客户端激活概率 ---
-# 每个客户端 i 的本地计算激活概率 p_i = P(v_i(k) = 1)
-# 支持两种模式:
-#   "uniform": 所有客户端使用相同的激活概率 (由 activation_prob 指定)
-#   "heterogeneous": 每个客户端独立采样激活概率 (由 activation_prob_min/max 指定范围)
-client_activation_mode: "heterogeneous"     # "uniform" 或 "heterogeneous"
+# --- 客户端激活概率 d_i ---
+# 每个客户端 i 的本地计算激活概率 d_i = P(v_i(k) = 1)
+# 支持四种模式:
+#   "compute_aligned": [默认, 环境对齐] 按客户端算力等级一次性确定并固定:
+#                      d_i = d_base + (1-d_base)·(f_i - f_Low)/(f_High - f_Low)
+#                      f_i = 设备频率 × 个体异构因子 (Low 2.5GHz/Medium 3.5GHz/High 4.5GHz)
+#                      d_base=0.6 时 d_i ∈ [0.6, 1.0], 算力越强参与概率越高
+#   "uniform":        所有客户端使用相同的激活概率 (由 activation_prob 指定)
+#   "heterogeneous":  [论文原设定] 每个客户端每轮独立重采样激活概率
+#                     (由 activation_prob_min/max 指定范围, 论文 Beta 风格)
+#   "beta":           [论文原设定] Beta(alpha,beta) 每轮重采样
+client_activation_mode: "compute_aligned"   # "compute_aligned"/"uniform"/"heterogeneous"/"beta"
 activation_prob: 0.8                  # 统一激活概率 (uniform 模式)
 activation_prob_min: 0.5             # 最小激活概率 (heterogeneous 模式)
 activation_prob_max: 0.9             # 最大激活概率 (heterogeneous 模式)
+d_base: 0.6                          # compute_aligned 模式基准激活概率 (d_min)
+                                        # 越大 d_min 越大, 收敛越快 (论文 Sec 4.4);
+                                        # 0.6 -> d_i ∈ [0.6, 1.0], E[d]≈0.8
 
-# --- 链路激活概率 ---
-# 链路 (i,j) 的激活概率 p̂_ij = P(v̂_ij(k) = 1)
-# 支持两种模式:
-#   "independent": 每条链路独立采样
+# --- 链路激活概率 b_ij ---
+# 链路 (i,j) 的激活概率 b_ij = P(v̂_ij(k) = 1)
+# 支持三种模式:
+#   "link_quality":   [默认, 环境对齐] 按 Gilbert-Elliott 稳态成功率一次性确定:
+#                     b_ij = π_G·(1-ε_g) + (1-π_G)·(1-ε_b), π_G = r/(p+r)
+#                     即 Low 发送方≈0.78 / Medium≈0.84 / High≈0.88,
+#                     与实验框架真实链路丢失分布一致
+#   "independent":    每条链路使用相同激活概率 (由 link_activation_prob 指定)
 #   "node_dependent": 节点相关模式, v̂_ij(k) = u_i(k) · u_j(k)
-#                    即链路可用当且仅当两端节点都活跃
-link_activation_mode: "independent"  # "independent" 或 "node_dependent"
+link_activation_mode: "link_quality"  # "link_quality"/"independent"/"node_dependent"
 link_activation_prob: 0.7             # 链路独立激活概率 (independent 模式)
 
 # --- 通信权重 ---
@@ -47,24 +66,36 @@ link_activation_prob: 0.7             # 链路独立激活概率 (independent �
 # delay = processing_time + comm_weight * transmission_time
 comm_weight: 1.0
 
-# --- 学习率调度 ---
-# DSpodFL 收敛要求: α(k) = O(1/k^β), β ∈ (0.5, 1]
+# --- 学习率调度 α(k) ---
+# 论文 Prop 4.10: 常步长 α 满足约束时 DSpodFL 获几何收敛率 O(ρ(Φ)^K),
+# 与 DGD 类算法一致; 递减步长 α(k)=α/(k+1)^β 用于零最优性 gap (次线性率).
+# 为实现"模拟时间-准确率"快速收敛, 默认与 DFedAvg 对齐使用常步长.
 # 支持调度类型:
-#   "constant": α(k) = lr (恒定)
-#   "inverse": α(k) = lr / (k+1)^beta (逆时间递减)
-lr_schedule: "inverse"                # "constant" 或 "inverse"
-lr_beta: 0.5                          # 逆时间递减指数 β
+#   "constant": α(k) = lr (恒定, 默认)
+#   "inverse": α(k) = lr / (k+1)^beta (逆时间递减, 真正写入 optimizer)
+lr_schedule: "constant"              # "constant" 或 "inverse"
+lr_beta: 0.5                          # 逆时间递减指数 β (仅 inverse 模式)
+
+# --- 本地 epoch 粒度 (目标二) ---
+# 偶发性决策的作用单位: v_i(k)=1 时客户端本轮执行 E_i(k) 个 local_epoch,
+# E_i(k) ~ Uniform{local_epoch_min, ..., max_local_epoch}, 上限 5.
+# 目的: 缩短各客户端与全局模型的偏差分歧 (减小本地漂移),
+#       并以更短的轮次时长换取更高的聚合频率 (仿真时间口径下更快收敛).
+# 注意: max_local_epoch 会与 client.num_local_epoch 取较小值作为上限.
+local_epoch_mode: "uniform"          # "uniform"(E~U{min..max}) 或 "full"(E=num_local_epoch)
+max_local_epoch: 5                   # 单轮最大本地 epoch 数 (场景要求上限 5)
+local_epoch_min: 1                   # 单轮最小本地 epoch 数 (v_i(k)=1 时至少 1 个)
 
 # --- 梯度控制 ---
-# 防止梯度爆炸导致 NaN 的关键参数:
-#   max_grad_norm: 梯度裁剪阈值 (L2范数), 超过此值则按比例缩放
-#   注意: 参考实现使用单batch SGD，而当前实现使用多epoch全量训练。
-#         梯度会自动归一化 (除以 num_local_epoch)，此参数作为额外保护。
-max_grad_norm: 1.0                    # 梯度裁剪阈值 (推荐: 0.5-2.0)
+# 梯度口径 (目标二): g_i(k) = θ_before - θ_after (整 epoch 漂移, 含 lr/动量),
+# 与官方参考实现 Agent.py 的 param - param2 同口径, 不再除以 epoch 数.
+# max_grad_norm 仅作数值安全阀 (L2 范数), 正常训练远低于该值;
+# 旧版 1.0 的过度裁剪会把有效学习率压到 ~1e-3 量级, 是收敛变慢的主因之一.
+max_grad_norm: 100.0                 # 梯度安全裁剪阈值 (推荐 50-200, 仅防数值爆炸)
 
 # --- 偶相关掉模式 ---
 # 是否允许不同客户端的 v_i(k) 相关 (模拟相关掉线)
-# "independent": 各客户端独立采样
+# "independent": 各客户端独立采样 (默认, 满足论文 Assumption 4.3-(b))
 # "correlated": 使用高斯 Copula 模拟相关掉线
 correlation_mode: "independent"       # "independent" 或 "correlated"
 correlation_coefficient: 0.3          # 相关系数 (correlated 模式)
@@ -73,6 +104,8 @@ correlation_coefficient: 0.3          # 相关系数 (correlated 模式)
 # 是否使用归一化时间单位 (参考论文实现)
 # true: 使用 v_i(k)/p_i 作为 processing_time
 # false: 使用 FLOPs-based 时间估算 (与其他算法一致)
+# 说明: 仿真计时始终使用与其他算法一致的 FLOPs 估算 (T=D×R×C/f_i),
+#       其中 R 取本轮实际决策的本地 epoch 数 E_i(k); 归一化时间仅用于理论分析.
 use_normalized_time: true             # 推荐 true (论文标准)
 
 # --- 日志 ---

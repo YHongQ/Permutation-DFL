@@ -1,0 +1,1181 @@
+# src/client.py
+"""异步 DFL 客户端（迁移自 Energy_DFL，去除对齐/AW/旧版同步通信）.
+
+核心:
+  - epoch 训练（num_local_epoch 控制本地计算量）
+  - 低/中/高等级计算/传输时间 FLOPs 估算
+  - DFedAvg: 按样本数加权平均
+  - 通信量统计: 累计发送字节数
+"""
+
+import os
+import copy
+import random
+import logging
+from collections import defaultdict
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Subset
+
+from src.sam_optimizer import SAM, ASAM
+
+from src.communication import Mailbox, NeighborInfo
+from src.models import init_model
+from src.time_estimator import (
+    estimate_compute_time,
+    get_device_frequency, get_model_size_bytes, HETEROGENEITY_RANGE,
+)
+from src.utils import Set_ClientName, assign_dataset
+from typing import List, Optional, Tuple
+
+
+class AsyncDFLClient:
+    """异步 DFL 客户端."""
+
+    def __init__(self, client_id: int, model_name: str, dataset_name: str,
+                 batch_size: int, num_local_epoch: int, lr: float, momentum: float,
+                 device: torch.device, config: dict, result_dir: str,
+                 init_seed: int = None):
+        self._client_id = client_id
+        self._client_name = Set_ClientName(client_id)
+        self._model_name = model_name
+        self._dataset_name = dataset_name
+        num_class, image_dim, image_channel = assign_dataset(dataset_name)
+
+        # PAN 位置感知神经元 (可选, 由 config 的 pan 段自动注入;
+        # 通过 method.name: "pan" 或 pan.enabled: true 开启, 细节参数来自 config/config_pan.yaml)
+        pan_node = config.get("pan") or {}
+        self._pan_enabled = bool(pan_node.get("enabled", False))
+        self._pan_cfg: Optional[dict] = (
+            pan_node.get("params") if self._pan_enabled else None)
+
+        # 独立 init_seed（DFL 标准设定: 各客户端初始权重不同）
+        if init_seed is not None:
+            prev_torch = torch.initial_seed()
+            prev_np = np.random.get_state()
+            prev_rand = random.getstate()
+            torch.manual_seed(init_seed)
+            np.random.seed(init_seed)
+            random.seed(init_seed)
+            self._model = init_model(model_name, num_class, image_channel,
+                                     pan_cfg=self._pan_cfg)
+            torch.manual_seed(prev_torch)
+            np.random.set_state(prev_np)
+            random.setstate(prev_rand)
+        else:
+            self._model = init_model(model_name, num_class, image_channel,
+                                     pan_cfg=self._pan_cfg)
+
+        self._num_class = num_class
+        self._image_channel = image_channel
+        self._batch_size = batch_size
+        self._num_local_epoch = num_local_epoch
+        self._lr = lr
+        self._momentum = momentum
+        self._device = device
+        self._config = config
+
+        # 时间均值/标准差（旧 Gaussian 模式, 仅在未配置 FLOPs 模型时使用）
+        self._train_time_mean = 20.0
+        self._train_time_std = 2.0
+        self._transport_time_mean = 5.0
+        self._transport_time_std = 0.5
+
+        # 客户端能力等级 (Low/Medium/High)
+        self._compute_level = "Medium"
+        # 设备频率 (Hz, 由 set_compute_level 设置) 和随机异构因子
+        self._device_frequency = 2.5e9   # 默认 Medium
+        self._heterogeneity_factor = 1.0  # f_i = f_base × (1 + ε)
+        self._transport_level = "Medium"
+
+        # 聚合权重类型: "total" (训练集总大小 N) 或 "subset" (本轮实际训练子集大小 D(t))
+        client_cfg = config.get("client", {})
+        self._aggregation_weight = str(client_cfg.get("aggregation_weight", "total")).lower()
+        if self._aggregation_weight not in ("total", "subset"):
+            self._aggregation_weight = "total"
+
+        # 通信量统计
+        self._total_bytes_sent = 0  # 累计发送字节数
+        self._model_size_original = get_model_size_bytes(self._model)  # 原始模型大小 (字节)
+
+        # 数据集
+        self._trainset = None
+        self._trainsetSize = 0
+        self._testset = None
+
+        # 时钟与轮次
+        self._start_time = 0.0
+        self._communication_round = 0
+        self._sent_rounds: set = set()  # 去重: 已发送的轮次, 防止重复广播
+        self._round_loss = []
+        self._round_time = []
+
+        # 信箱 (磁盘缓存, 聚合时主动清理旧版本)
+        cache_root = os.path.join(result_dir, "cache")
+        self.mailbox = Mailbox(cache_root=cache_root)
+
+        # 优化器（持久化）
+        self._optimizer = None
+
+        # BFS 树对齐器 (可选, 由 carry 注入; None=未启用对齐)
+        self._bfs_aligner = None
+
+        # 子集构造器 (可选, 由 carry 注入; None=未启用)
+        self._subset_constructor = None
+        self._num_classes = 10  # 默认, 由 carry 设置实际值
+        self._cached_neighbor_protos = []
+        self._cached_data_sizes = []
+
+        # 子集训练时实际使用的样本索引 (全量训练时为 None)
+        self._current_train_indices: Optional[List[int]] = None
+
+        # DSpodFL (可选, 由 carry 注入; None=未启用)
+        self._dspodfl_enabled = False
+        self._dspodfl_cfg: Optional[dict] = None
+        self._neighbor_degrees: dict = {}  # {neighbor_id: degree}
+        self._degree_i: int = 0  # 本地节点度数
+        self._sporadic_rng = np.random.default_rng()
+        self._v_i_k: int = 1  # 当前轮次客户端活跃度 v_i(k)
+        self._v_ij_k: dict = {}  # 当前轮次链路活跃度 {neighbor_id: v̂_ij(k)}
+        self._dspodfl_aggr: Optional[dict] = None  # 缓存的聚合结果 (state_dict)
+        self._dspodfl_lr: float = lr  # DSpodFL 当前学习率 α(k)
+        self._dspodfl_max_grad_norm: float = 1.0  # 梯度裁剪阈值 (防止梯度爆炸)
+        self._dspodfl_nan_detected: bool = False  # NaN检测标志
+
+        # DFedSAM (可选, 由 carry 注入; None=未启用)
+        self._sam_enabled = False
+        self._sam_cfg: Optional[dict] = None
+        self._sam_rho: float = 0.05
+        self._sam_eta: float = 0.0
+        self._sam_use_asam: bool = False
+        self._sam_minimizer = None  # SAM minimizer 实例
+        self._sam_first_grad_norm = 0.0  # 第一轮梯度范数 (用于日志)
+
+        # 客户端日志 (输出到 logs/ClientLog/)
+        client_dir = os.path.join(result_dir, "logs", "ClientLog")
+        os.makedirs(client_dir, exist_ok=True)
+        self.logger = logging.getLogger(self._client_name)
+        self.logger.setLevel(logging.INFO)
+        if not self.logger.handlers:
+            fh = logging.FileHandler(
+                os.path.join(client_dir, f"{self._client_name}.log"),
+                mode="a", encoding="utf-8",
+            )
+            fmt = logging.Formatter(
+                f"%(asctime)s - {self._client_name} - [%(tag)s] - %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
+            fh.setFormatter(fmt)
+            self.logger.addHandler(fh)
+        self.logger.info(
+            f"初始化完成 | model={model_name} | epoch={num_local_epoch} | "
+            f"batch_size={batch_size} | lr={lr} | device={device}",
+            extra={"tag": "客户端初始化"},
+        )
+
+        # PAN: 启用时补齐日志 (模型已在初始化时按 pan_cfg 构建)
+        if self._pan_enabled and self._pan_cfg is not None:
+            self.set_pan_config(self._pan_cfg, enabled=True)
+
+    # ---------- 数据加载 ----------
+    def load_trainset(self, trainset):
+        self._trainset = trainset
+        self._trainsetSize = len(trainset)
+        self.logger.info(
+            f"训练集大小: {self._trainsetSize} | 原始模型大小={self._model_size_original}B",
+            extra={"tag": "数据集初始化"},
+        )
+
+    def load_testset(self, testset):
+        self._testset = testset
+        self.logger.info(f"测试集大小: {len(testset)}", extra={"tag": "数据集初始化"})
+
+    # ---------- 访问器 ----------
+    def get_client_name(self): return self._client_name
+    def get_client_id(self): return self._client_id
+
+    def get_model(self, to_cpu: bool = False):
+        """返回模型深拷贝 (用于本地训练和测试)."""
+        m = copy.deepcopy(self._model)
+        if to_cpu:
+            m = m.cpu()
+        return m
+
+    def get_pruned_model(self) -> tuple:
+        """返回用于 P2P 传输的模型副本.
+
+        Returns:
+            (model, prune_mask, model_size_bytes)
+            - model: 模型副本 (CPU, 可 deepcopy)
+            - prune_mask: 空掩码字典 (保留接口, 当前不剪枝)
+            - model_size_bytes: 原始模型大小 (字节)
+        """
+        model_copy = copy.deepcopy(self._model).cpu()
+        masks = {}
+        pruned_size = get_model_size_bytes(model_copy)
+        return model_copy, masks, pruned_size
+
+    def get_trainset_size(self): return self._trainsetSize
+    def get_communication_round(self): return self._communication_round
+    def get_local_start_time(self): return self._start_time
+    def set_local_start_time(self, t: float): self._start_time = t
+    def get_round_loss(self): return self._round_loss, self._round_time
+    def get_total_bytes_sent(self) -> int: return self._total_bytes_sent
+    def get_model_size_original(self) -> int: return self._model_size_original
+
+    # ---------- 等级设置 ----------
+    def set_compute_level(self, level: str):
+        if level not in ("Low", "Medium", "High"):
+            raise ValueError(f"Unknown level: {level}")
+        self._compute_level = level
+        self._device_frequency = get_device_frequency(level)
+        # 随机异构因子: f_i = f_base × (1 + ε), ε ∈ [-0.2, 0.2]
+        self._heterogeneity_factor = 1.0 + np.random.uniform(
+            -HETEROGENEITY_RANGE, HETEROGENEITY_RANGE)
+        effective_freq = self._device_frequency * self._heterogeneity_factor
+        self.logger.info(
+            f"计算等级: {level} | f_base={self._device_frequency/1e9:.2f}GHz | "
+            f"hetero={self._heterogeneity_factor:.4f} | "
+            f"f_eff={effective_freq/1e9:.4f}GHz",
+            extra={"tag": "计算等级"},
+        )
+
+    def set_transport_level(self, level: str):
+        if level not in ("Low", "Medium", "High"):
+            raise ValueError(f"Unknown level: {level}")
+        self._transport_level = level
+        self.logger.info(
+            f"传输等级: {level}",
+            extra={"tag": "传输等级"},
+        )
+
+    def set_bfs_aligner(self, aligner):
+        """设置 BFS 树对齐器 (可选, 由 carry 注入).
+
+        设置后, dfed_avg 聚合时会对非父邻居做置换对齐到父节点模型.
+        """
+        self._bfs_aligner = aligner
+
+    def set_subset_constructor(self, constructor, num_classes: int):
+        """设置子集构造器 (可选, 由 carry 注入).
+
+        设置后, 每轮训练前会构造子集 (仅真实筛选样本),
+        使用真实样本训练, 并在通信前计算本地原型附带传输.
+        """
+        self._subset_constructor = constructor
+        self._num_classes = num_classes
+
+    def set_dspodfl_config(self, dspodfl_cfg: dict, enabled: bool):
+        """设置 DSpodFL 配置 (可选, 由 carry 注入)."""
+        self._dspodfl_enabled = enabled
+        self._dspodfl_cfg = dspodfl_cfg
+        if enabled:
+            # 读取梯度裁剪阈值 (防止梯度爆炸)
+            self._dspodfl_max_grad_norm = float(dspodfl_cfg.get("max_grad_norm", 1.0))
+            self.logger.info(
+                f"DSpodFL 已启用 | client_activation={dspodfl_cfg.get('client_activation_mode', 'uniform')} | "
+                f"activation_prob={dspodfl_cfg.get('activation_prob', 0.8)} | "
+                f"link_mode={dspodfl_cfg.get('link_activation_mode', 'node_dependent')} | "
+                f"lr_schedule={dspodfl_cfg.get('lr_schedule', 'inverse')} | "
+                f"lr_beta={dspodfl_cfg.get('lr_beta', 0.5)} | "
+                f"max_grad_norm={self._dspodfl_max_grad_norm}",
+                extra={"tag": "DSpodFL配置"},
+            )
+        else:
+            self.logger.info("DSpodFL 已关闭", extra={"tag": "DSpodFL配置"})
+
+    def set_neighbor_degrees(self, neighbor_degrees: dict, degree_i: int):
+        """设置邻居度数信息 (由 carry 注入, 用于 Metropolis-Hastings 权重)."""
+        self._neighbor_degrees = neighbor_degrees
+        self._degree_i = degree_i
+        self.logger.info(
+            f"邻居度数信息 | degree_i={degree_i} | "
+            f"neighbor_degrees={neighbor_degrees}",
+            extra={"tag": "DSpodFL配置"},
+        )
+
+    def get_dspodfl_prob_sgd(self) -> float:
+        """获取 DSpodFL 客户端激活概率 p_i (用于归一化时间计算).
+
+        Returns:
+            prob_sgd: P(v_i(k) = 1), 即客户端本地计算激活概率
+        """
+        if not self._dspodfl_enabled or self._dspodfl_cfg is None:
+            return 1.0
+
+        activation_mode = self._dspodfl_cfg.get("client_activation_mode", "uniform")
+        if activation_mode == "heterogeneous":
+            # 异构模式: 返回当前客户端的激活概率 (采样时保存)
+            return getattr(self, "_prob_sgd_i", 0.8)
+        else:
+            # 统一模式: 返回配置的统一概率
+            return self._dspodfl_cfg.get("activation_prob", 0.8)
+
+    def get_dspodfl_prob_aggr(self, neighbor_id: int) -> float:
+        """获取 DSpodFL 链路激活概率 p̂_ij (用于归一化传输时间计算).
+
+        Args:
+            neighbor_id: 邻居客户端 ID
+
+        Returns:
+            prob_aggr: P(v̂_ij(k) = 1), 即链路激活概率
+        """
+        if not self._dspodfl_enabled or self._dspodfl_cfg is None:
+            return 1.0
+
+        link_mode = self._dspodfl_cfg.get("link_activation_mode", "independent")
+        if link_mode == "node_dependent":
+            # 节点相关模式: p̂_ij = p_i * p_j
+            prob_i = self.get_dspodfl_prob_sgd()
+            # 邻居概率 (简化处理, 使用相同分布)
+            prob_j = prob_i  # 假设同分布
+            return prob_i * prob_j
+        else:
+            # 独立链路模式
+            return self._dspodfl_cfg.get("link_activation_prob", 0.7)
+
+    def set_sam_config(self, sam_cfg: dict, enabled: bool):
+        """设置 DFedSAM 配置 (可选, 由 carry 注入)."""
+        self._sam_enabled = enabled
+        self._sam_cfg = sam_cfg
+        if enabled:
+            self._sam_rho = sam_cfg.get("rho", 0.05)
+            self._sam_eta = sam_cfg.get("eta", 0.0)
+            self._sam_use_asam = sam_cfg.get("use_asam", False)
+            self.logger.info(
+                f"DFedSAM 已启用 | rho={self._sam_rho} | eta={self._sam_eta} | "
+                f"use_asam={self._sam_use_asam}",
+                extra={"tag": "DFedSAM配置"},
+            )
+        else:
+            self.logger.info("DFedSAM 已关闭", extra={"tag": "DFedSAM配置"})
+
+    def set_pan_config(self, pan_cfg: dict, enabled: bool):
+        """设置 PAN 配置 (可选, 由 config 的 pan 段自动注入, carry 亦可显式调用).
+
+        PAN 作用于模型结构层: 客户端使用带位置编码的模型变体
+        (如 AlexCifarNet -> AlexCifarNetPAN). 位置编码固定不可学习,
+        不进 state_dict, 不增加任何通信字节.
+
+        Args:
+            pan_cfg: PAN 超参 dict (见 src/pan/config.py::PANConfig)
+            enabled: 是否启用
+        """
+        from src.pan import resolve_pan_model_name
+
+        self._pan_enabled = enabled
+        self._pan_cfg = pan_cfg if enabled else None
+        if not enabled:
+            return
+
+        # 若构造时尚未切换到 PAN 变体 (例如程序化构造客户端且未经 resolve_method),
+        # 此处重建模型并保持已有权重 (PAN 变体与基线 state_dict 完全一致)
+        target_name = resolve_pan_model_name(self._model_name, True)
+        if target_name != self._model_name and type(self._model).__name__ != target_name:
+            state = self._model.state_dict()
+            self._model_name = target_name
+            self._model = init_model(
+                target_name, self._num_class, self._image_channel, pan_cfg=self._pan_cfg)
+            self._model.load_state_dict(state)
+
+        self.logger.info(
+            f"PAN 已启用 | model={self._model_name} | "
+            f"pe_way={self._pan_cfg.get('pe_way', 'sin')} | "
+            f"pe_t={self._pan_cfg.get('pe_t', 1.0)} | "
+            f"pe_op={self._pan_cfg.get('pe_op', 'add')} | "
+            f"pe_alpha={self._pan_cfg.get('pe_alpha', 0.15)} | "
+            f"pe_ratio={self._pan_cfg.get('pe_ratio', 1.0)}",
+            extra={"tag": "PAN配置"},
+        )
+
+    # ---------- SAM Minimizer ----------
+    def _create_sam_minimizer(self, optimizer):
+        """创建 SAM/ASAM Minimizer 实例.
+
+        Args:
+            optimizer: PyTorch 优化器 (SGD)
+
+        Returns:
+            SAM minimizer 实例
+        """
+        params = {
+            "model": self._model,
+            "optimizer": optimizer,
+            "rho": self._sam_rho,
+            "eta": self._sam_eta,
+        }
+        if self._sam_use_asam:
+            return ASAM(**params)
+        else:
+            return SAM(**params)
+
+    def _train_step_sam(self, x, y, loss_fn):
+        """执行单步 SAM 训练 (Ascent + Descent).
+
+        Args:
+            x: 输入数据
+            y: 标签
+            loss_fn: 损失函数
+
+        Returns:
+            loss: 当前 batch 的损失值
+            grad_norm: 第一轮梯度的 L2 范数 (用于日志)
+        """
+        y = y.long()
+        self._model.train()
+        self._sam_minimizer.optimizer.zero_grad()
+
+        # === Ascent Step ===
+        # 1. 在当前权重 w 处计算梯度
+        out = self._model(x)
+        loss = loss_fn(out, y)
+        loss.backward()
+
+        # 2. 执行上升步: w -> w + epsilon (扰动)
+        self._sam_minimizer.ascent_step()
+
+        # === Descent Step ===
+        # 3. 在扰动点 w' 处计算梯度
+        self._model.train()
+        out = self._model(x)
+        loss = loss_fn(out, y)
+        loss.backward()
+
+        # 4. 使用扰动点的梯度更新原始权重 w
+        self._sam_minimizer.descent_step()
+
+        # 计算第一轮梯度范数 (用于日志)
+        grad_norm = self._sam_minimizer.get_last_grad_norm()
+
+        return loss.item(), grad_norm
+
+    # ---------- DSpodFL 偶发性采样 ----------
+    def sample_sporadic_indicators(self, neighbors: list):
+        """采样双偶发性指示变量 v_i(k) 和 {v̂_ij(k)}.
+
+        参考论文实现:
+          - v_i(k) ~ Bernoulli(p_i), p_i 为客户端激活概率
+          - v̂_ij(k) = u_i(k) · u_j(k) (节点相关模式)
+          - 或 v̂_ij(k) ~ Bernoulli(p̂_ij) (独立链路模式)
+
+        Args:
+            neighbors: 邻居 ID 列表
+        """
+        if not self._dspodfl_enabled or self._dspodfl_cfg is None:
+            self._v_i_k = 1
+            self._v_ij_k = {j: 1 for j in neighbors}
+            self._prob_sgd_i = 1.0
+            return
+
+        cfg = self._dspodfl_cfg
+        rng = self._sporadic_rng
+
+        # === 采样 v_i(k): 客户端活跃度 ===
+        activation_mode = cfg.get("client_activation_mode", "uniform")
+        if activation_mode == "heterogeneous":
+            # 异构模式: 每个客户端独立采样激活概率
+            p_i = rng.uniform(
+                cfg.get("activation_prob_min", 0.5),
+                cfg.get("activation_prob_max", 0.9),
+            )
+        else:
+            # 统一模式: 所有客户端使用相同激活概率
+            p_i = cfg.get("activation_prob", 0.8)
+        self._v_i_k = int(rng.random() < p_i)
+        self._prob_sgd_i = p_i  # 保存概率值供归一化时间计算使用
+
+        # === 采样 {v̂_ij(k)}: 链路活跃度 ===
+        link_mode = cfg.get("link_activation_mode", "independent")
+        self._v_ij_k = {}
+
+        if link_mode == "node_dependent":
+            # 节点相关模式: v̂_ij(k) = u_i(k) · u_j(k)
+            # u_i(k) 已由 v_i(k) 决定 (客户端活跃则链路可能活跃)
+            u_i = self._v_i_k
+            for j in neighbors:
+                # 邻居 j 的活跃状态 (使用相同概率采样)
+                if activation_mode == "heterogeneous":
+                    p_j = rng.uniform(
+                        cfg.get("activation_prob_min", 0.5),
+                        cfg.get("activation_prob_max", 0.9),
+                    )
+                else:
+                    p_j = p_i
+                u_j = int(rng.random() < p_j)
+                self._v_ij_k[j] = u_i * u_j
+        else:
+            # 独立链路模式: 每条链路独立采样
+            p_link = cfg.get("link_activation_prob", 0.7)
+            for j in neighbors:
+                self._v_ij_k[j] = int(rng.random() < p_link)
+
+        if cfg.get("log", {}).get("verbose", True):
+            active_links = sum(1 for v in self._v_ij_k.values() if v == 1)
+            self.logger.info(
+                f"DSpodFL 偶采样 | v_i(k)={self._v_i_k} (p_i={p_i:.2f}) | "
+                f"活跃链路={active_links}/{len(neighbors)}",
+                extra={"tag": "DSpodFL偶发性"},
+            )
+
+    @staticmethod
+    def _clip_gradient(grad: torch.Tensor, max_norm: float = 1.0) -> torch.Tensor:
+        """梯度裁剪: 防止梯度爆炸导致 NaN.
+
+        使用 L2 范数裁剪, 如果梯度范数超过 max_norm, 则按比例缩放.
+
+        Args:
+            grad: 梯度张量
+            max_norm: 最大梯度范数阈值
+
+        Returns:
+            裁剪后的梯度
+        """
+        grad_norm = torch.norm(grad)
+        if grad_norm > max_norm:
+            grad = grad * (max_norm / (grad_norm + 1e-8))
+        return grad
+
+    def compute_dspodfl_lr(self) -> float:
+        """计算 DSpodFL 当前学习率 α(k).
+
+        调度策略:
+          - "constant": α(k) = lr
+          - "inverse": α(k) = lr / (k+1)^beta
+        """
+        if not self._dspodfl_enabled or self._dspodfl_cfg is None:
+            return self._lr
+
+        schedule = self._dspodfl_cfg.get("lr_schedule", "constant")
+        if schedule == "inverse":
+            beta = self._dspodfl_cfg.get("lr_beta", 0.5)
+            k = max(self._communication_round, 0)
+            self._dspodfl_lr = self._lr / ((k + 1) ** beta)
+        else:
+            self._dspodfl_lr = self._lr
+        return self._dspodfl_lr
+
+    # ---------- DSpodFL 聚合与更新 ----------
+    def dspodfl_avg(self):
+        """DSpodFL  gossip 聚合: 使用 Metropolis-Hastings 权重计算邻居差异加权和.
+
+        聚合公式:
+          aggr_i(k) = Σ_{j∈N_i} r_ij · (θ_j(k) - θ_i(k)) · v̂_ij(k)
+        其中 Metropolis-Hastings 权重:
+          r_ij = 1 / (1 + max{|N_i|, |N_j|})
+
+        Returns:
+            (valid_neighbors, aggr_state)
+            - aggr_state: 聚合结果 state_dict (参数差值和), 无活跃邻居时为 None
+        """
+        self.logger.info(
+            f"开始 DSpodFL 聚合 | 本轮开始时间={self._start_time:.4f} | "
+            f"信箱状态: {self.mailbox.get_storage_summary()}",
+            extra={"tag": "DSpodFL"},
+        )
+        valid_neighbors = self.mailbox.get_valid_neighbor_info(self._start_time)
+
+        if len(valid_neighbors) == 0:
+            self.logger.info("无有效邻居模型, 聚合项为零", extra={"tag": "DSpodFL"})
+            self._dspodfl_aggr = None
+            return valid_neighbors, self._dspodfl_aggr
+
+        for nb in valid_neighbors:
+            self.logger.info(
+                f"  选用邻居 Client{nb.sender_id:05d} | recv_time={nb.recv_time:.4f} | "
+                f"comm_round={nb.comm_round} | data_num={nb.data_num} | "
+                f"v̂_ij(k)={self._v_ij_k.get(nb.sender_id, 1)}",
+                extra={"tag": "DSpodFL"},
+            )
+
+        # 本地模型移到 GPU
+        self._model.to(self._device)
+        local_state = self._model.state_dict()
+        old_model = self._model
+
+        neighbor_models_on_device = []
+        try:
+            for nb in valid_neighbors:
+                nb_model_cpu = nb.load_model()
+                nb_model_cpu.to(self._device)
+                neighbor_models_on_device.append(nb_model_cpu)
+
+            # 计算 DSpodFL 聚合: aggr = Σ r_ij · (θ_j - θ_i) · v̂_ij(k)
+            aggr_state = {}
+            active_count = 0
+            for i, nb in enumerate(valid_neighbors):
+                # 检查链路是否激活
+                v_ij = self._v_ij_k.get(nb.sender_id, 1)
+                if v_ij == 0:
+                    continue
+
+                # Metropolis-Hastings 权重: r_ij = 1 / (1 + max(|N_i|, |N_j|))
+                degree_j = self._neighbor_degrees.get(nb.sender_id, self._degree_i)
+                r_ij = 1.0 / (1 + max(self._degree_i, degree_j))
+
+                nb_state = neighbor_models_on_device[i].state_dict()
+                active_count += 1
+
+                for key in local_state.keys():
+                    local_val = local_state[key].float().to(self._device)
+                    nb_val = nb_state[key].float().to(self._device)
+                    diff = nb_val - local_val
+                    if key not in aggr_state:
+                        aggr_state[key] = r_ij * diff
+                    else:
+                        aggr_state[key] += r_ij * diff
+
+                self.logger.info(
+                    f"  聚合邻居 Client{nb.sender_id:05d} | r_ij={r_ij:.4f} | "
+                    f"degree_i={self._degree_i}, degree_j={degree_j}",
+                    extra={"tag": "DSpodFL"},
+                )
+
+            del local_state
+
+            if active_count == 0:
+                self.logger.info("无活跃链路, 聚合项为零", extra={"tag": "DSpodFL"})
+                self._dspodfl_aggr = None
+            else:
+                self._dspodfl_aggr = aggr_state
+                self.logger.info(
+                    f"DSpodFL 聚合完成 | 活跃邻居={active_count}/{len(valid_neighbors)}",
+                    extra={"tag": "DSpodFL"},
+                )
+
+            # 释放旧模型
+            old_model.cpu()
+            del old_model
+            if self._device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        finally:
+            # 释放 GPU 显存 (模型对象)
+            for m in neighbor_models_on_device:
+                m.cpu()
+            del neighbor_models_on_device
+            if self._device.type == "cuda":
+                torch.cuda.empty_cache()
+            # 注意: 不释放磁盘上的模型文件!
+            # DSpodFL 需要保留模型文件供下一轮聚合使用
+            # 信箱会在模型过时自动清理 (get_valid_neighbor_info)
+
+        return valid_neighbors, self._dspodfl_aggr
+
+    def dspodfl_update(self, gradient_state: dict = None):
+        """应用 DSpodFL 更新方程: θ_i(k+1) = θ_i(k) + aggr_i - g_i(k)·v_i(k)
+
+        参考论文实现 (Agent.py run_step2):
+          param.data += self.aggregation[param_idx] - self.gradient[param_idx]
+
+        注意: 梯度 g_i(k) = θ_before - θ_after 已包含学习率影响 (SGD步长),
+        因此更新方程中不再额外乘以学习率.
+
+        Args:
+            gradient_state: 本地梯度 state_dict (若 v_i(k)=0 则为 None 或零)
+        """
+        if not self._dspodfl_enabled:
+            return
+
+        # NaN检测: 如果上一轮检测到NaN, 跳过更新 (保持旧模型)
+        if self._dspodfl_nan_detected:
+            self.logger.warning(
+                "[DSpodFL] 上一轮检测到NaN, 跳过本轮更新 (保持旧模型)",
+                extra={"tag": "DSpodFL更新"},
+            )
+            self._dspodfl_nan_detected = False
+            return
+
+        self._model.to(self._device)
+        local_state = self._model.state_dict()
+
+        # 应用聚合项: θ_i(k) += aggr_i
+        if self._dspodfl_aggr is not None:
+            for key in local_state.keys():
+                aggr_val = self._dspodfl_aggr[key].to(self._device)
+                local_state[key] = local_state[key].float().to(self._device) + aggr_val
+
+        # 应用本地梯度: θ_i(k+1) -= g_i(k)·v_i(k)
+        # 注意: 梯度已包含学习率, 不再额外乘以 lr
+        if self._v_i_k == 1 and gradient_state is not None:
+            for key in local_state.keys():
+                grad_val = gradient_state[key].to(self._device)
+                local_state[key] = local_state[key] - grad_val
+
+        # NaN检测: 检查更新后的参数是否包含NaN
+        for key, val in local_state.items():
+            if torch.isnan(val).any() or torch.isinf(val).any():
+                self._dspodfl_nan_detected = True
+                self.logger.error(
+                    f"[DSpodFL] 检测到NaN/Inf in {key}, 取消本轮更新",
+                    extra={"tag": "DSpodFL更新"},
+                )
+                self._model.cpu()
+                if self._device.type == "cuda":
+                    torch.cuda.empty_cache()
+                return
+
+        # 加载更新后的参数
+        self._model.load_state_dict(local_state)
+        self._model.cpu()
+        if self._device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        self.logger.info(
+            f"DSpodFL 更新完成 | v_i(k)={self._v_i_k} | "
+            f"aggr={'有' if self._dspodfl_aggr is not None else '无'} | "
+            f"grad={'有' if self._v_i_k == 1 and gradient_state is not None else '无'}",
+            extra={"tag": "DSpodFL更新"},
+        )
+
+    def compute_local_prototype(self) -> Optional[torch.Tensor]:
+        """计算本地语义原型 (用于通信前附带传输).
+
+        在本地训练完成后、通信前调用.
+        t>=T (全量训练阶段) 停止计算 (返回 None).
+        """
+        if self._subset_constructor is None:
+            return None
+        if self._subset_constructor.is_full_train(self._communication_round):
+            return None
+        if self._trainset is None or self._trainsetSize == 0:
+            return None
+        from src.subset_constructor.prototype import compute_local_prototypes_from_dataset
+        proto = compute_local_prototypes_from_dataset(
+            model=self._model,
+            dataset=self._trainset,
+            num_classes=self._num_classes,
+            device=self._device,
+            batch_size=self._subset_constructor.cfg.feature.batch_size,
+            l2_normalize=self._subset_constructor.cfg.feature.l2_normalize,
+        )
+        return proto
+
+    def get_real_trainset_size(self) -> int:
+        """获取本轮实际训练样本数 (真实筛选, 用于时间估算).
+
+        t=0 或 t>=T 返回原始训练集大小.
+        """
+        if self._subset_constructor is None:
+            return self._trainsetSize
+        if self._subset_constructor.is_full_train(self._communication_round):
+            return self._trainsetSize
+        # 动态配比阶段: D(t) = N·ρ(t)
+        ratios = self._subset_constructor.compute_ratios(
+            self._communication_round, self._trainsetSize)
+        return max(1, ratios["D"])
+
+    def simulate_train_time(self) -> float:
+        num_samples = self.get_real_trainset_size()
+        if num_samples > 0:
+            t = estimate_compute_time(
+                model_name=self._model_name,
+                num_samples=num_samples,
+                num_epochs=self._num_local_epoch,
+                compute_level=self._compute_level,
+                heterogeneity_factor=self._heterogeneity_factor,
+            )
+            self.logger.info(
+                f"训练时间估算 | N={num_samples} (子集={self._subset_constructor is not None}) | "
+                f"E={self._num_local_epoch} | f={self._device_frequency/1e9:.2f}GHz | "
+                f"hetero={self._heterogeneity_factor:.4f} | T={t:.4f}s",
+                extra={"tag": "训练时间"},
+            )
+            return t
+        return float(np.random.normal(self._train_time_mean, self._train_time_std))
+
+    # ---------- 训练 ----------
+    def train(self, test_mode: bool = False, return_gradient: bool = False):
+        """本地训练 (支持 DSpodFL 偶发性计算).
+
+        Args:
+            test_mode: 测试模式 (跳过实际训练)
+            return_gradient: 是否返回梯度 state_dict (用于 DSpodFL 更新)
+
+        Returns:
+            若 return_gradient=True, 返回 (avg_loss, gradient_state_dict)
+            否则返回 avg_loss
+        """
+        if test_mode:
+            self.logger.info(
+                f"[测试模式] 第{self._communication_round}轮跳过实际训练",
+                extra={"tag": "本地训练"},
+            )
+            self._round_loss.append(0.0)
+            if return_gradient:
+                return 0.0, None
+            return 0.0
+
+        # DSpodFL: 若 v_i(k)=0, 跳过本地计算
+        if self._dspodfl_enabled and self._v_i_k == 0:
+            self.logger.info(
+                f"[DSpodFL] v_i(k)=0, 跳过第{self._communication_round}轮本地计算",
+                extra={"tag": "本地训练"},
+            )
+            self._round_loss.append(0.0)
+            if return_gradient:
+                return 0.0, None
+            return 0.0
+
+        self.logger.info(
+            f"开始第{self._communication_round}轮本地训练 (epoch={self._num_local_epoch})",
+            extra={"tag": "本地训练"},
+        )
+
+        # DSpodFL: 保存训练前模型状态 (用于计算梯度)
+        if self._dspodfl_enabled:
+            self._pre_train_state = {
+                key: val.clone().cpu()
+                for key, val in self._model.state_dict().items()
+            }
+
+        # ===== 子集构造: rho 变化日志 (训练前) =====
+        if self._subset_constructor is not None:
+            t = self._communication_round
+            rho_0 = self._subset_constructor._adaptive_rho_0
+            if rho_0 is not None and self._trainset is not None:
+                ratios = self._subset_constructor.compute_ratios(t, self._trainsetSize)
+                if self._subset_constructor.is_full_train(t):
+                    self.logger.info(
+                        f"ρ 变化 | t={t}/{self._subset_constructor.cfg.T} | "
+                        f"全量训练阶段 (ρ₀ⁱ={rho_0:.4f}, ρ(t)=1.0, D={self._trainsetSize})",
+                        extra={"tag": "ρ变化"},
+                    )
+                else:
+                    self.logger.info(
+                        f"ρ 变化 | t={t}/{self._subset_constructor.cfg.T} | "
+                        f"ρ₀ⁱ={rho_0:.4f} → ρ(t)={ratios['rho']:.4f} | "
+                        f"D(t)={ratios['D']}/{self._trainsetSize}",
+                        extra={"tag": "ρ变化"},
+                    )
+        self._model.to(self._device)
+        if self._optimizer is None:
+            self._optimizer = torch.optim.SGD(
+                self._model.parameters(), lr=self._lr, momentum=self._momentum)
+        loss_fn = nn.CrossEntropyLoss()
+        epoch_losses = []
+
+        # DFedSAM: 创建 SAM minimizer
+        self._sam_minimizer = None
+        if self._sam_enabled:
+            self._sam_minimizer = self._create_sam_minimizer(self._optimizer)
+            if self._sam_cfg and self._sam_cfg.get("log", {}).get("verbose", True):
+                self.logger.info(
+                    f"DFedSAM | SAM Minimizer 已创建 | rho={self._sam_rho} | "
+                    f"eta={self._sam_eta} | use_asam={self._sam_use_asam}",
+                    extra={"tag": "DFedSAM"},
+                )
+
+        # ===== 子集构造 (若启用且在动态配比阶段 1<=t<T) =====
+        use_subset = (self._subset_constructor is not None
+                      and not self._subset_constructor.is_full_train(self._communication_round)
+                      and self._communication_round > 0
+                      and self._trainset is not None)
+        subset_dataset = None
+        if use_subset:
+            neighbor_protos = self._cached_neighbor_protos
+            data_sizes = self._cached_data_sizes if self._cached_data_sizes else [self._trainsetSize]
+            local_proto = self.compute_local_prototype()
+            try:
+                selected_idx, stats = \
+                    self._subset_constructor.construct_subset(
+                        model=self._model, trainset=self._trainset,
+                        local_proto=local_proto,
+                        neighbor_protos=neighbor_protos, data_sizes=data_sizes,
+                        current_round=self._communication_round)
+                if selected_idx.numel() > 0:
+                    from src.subset_constructor.dataset import SubsetDataset, collate_subset
+                    selected_indices = selected_idx.tolist()
+                    subset_dataset = SubsetDataset(selected_indices)
+                    self._current_train_indices = selected_indices
+            except Exception as e:
+                self.logger.warning(
+                    f"子集构造失败, 回退全量训练: {e}",
+                    extra={"tag": "子集构造"},
+                )
+                use_subset = False
+
+        # ===== 训练 =====
+        # 子集构造/原型计算内部会 model.cpu(), 训练前需重新移到 device
+        self._model.to(self._device)
+
+        if use_subset and subset_dataset is not None:
+            # 子集训练: 仅真实样本, 完整网络前向
+            loader = DataLoader(
+                subset_dataset, batch_size=self._batch_size, shuffle=True,
+                collate_fn=lambda batch: collate_subset(batch, self._trainset, self._device),
+                num_workers=0)
+            for ep in range(self._num_local_epoch):
+                for real_x, real_y in loader:
+                    if real_x.size(0) == 0:
+                        continue
+                    if self._sam_enabled and self._sam_minimizer is not None:
+                        # DFedSAM: 两步梯度计算
+                        loss_val, grad_norm = self._train_step_sam(real_x, real_y, loss_fn)
+                        epoch_losses.append(loss_val)
+                        self._sam_first_grad_norm = grad_norm
+                    else:
+                        self._model.train()
+                        self._optimizer.zero_grad()
+                        out = self._model(real_x)
+                        loss = loss_fn(out, real_y)
+                        epoch_losses.append(loss.item())
+                        loss.backward()
+                        self._optimizer.step()
+        else:
+            # 全量训练 (t=0 或 t>=T, 原逻辑)
+            self._current_train_indices = None
+            loader = DataLoader(
+                self._trainset, batch_size=self._batch_size, shuffle=True,
+            )
+            for ep in range(self._num_local_epoch):
+                for x, y in loader:
+                    x, y = x.to(self._device), y.to(self._device)
+                    if self._sam_enabled and self._sam_minimizer is not None:
+                        # DFedSAM: 两步梯度计算
+                        loss_val, grad_norm = self._train_step_sam(x, y, loss_fn)
+                        epoch_losses.append(loss_val)
+                        self._sam_first_grad_norm = grad_norm
+                    else:
+                        self._model.train()
+                        self._optimizer.zero_grad()
+                        out = self._model(x)
+                        loss = loss_fn(out, y.long())
+                        epoch_losses.append(loss.item())
+                        loss.backward()
+                        self._optimizer.step()
+
+        avg = float(np.mean(epoch_losses)) if epoch_losses else 0.0
+        self._round_loss.append(avg)
+
+        # DFedSAM: 学习率调度 (逆时间递减)
+        if self._sam_enabled and self._sam_cfg:
+            schedule = self._sam_cfg.get("lr_schedule", "constant")
+            if schedule == "inverse":
+                beta = self._sam_cfg.get("lr_beta", 0.5)
+                k = max(self._communication_round, 0)
+                new_lr = self._lr / ((k + 1) ** beta)
+                for param_group in self._optimizer.param_groups:
+                    param_group["lr"] = new_lr
+
+        # DSpodFL: 计算梯度 g_i(k) = θ_before - θ_after
+        # 参考论文实现: gradient = param.data - param2.data (原始权重差, 不除以 lr)
+        # 更新方程: θ_i(k+1) = θ_i(k) + aggr_i - α(k)·g_i(k)·v_i(k)
+        #
+        # 注意: 参考实现使用单batch SGD计算梯度，而当前实现使用多epoch全量训练。
+        # 为保持梯度幅度一致，需要将梯度归一化 (除以 num_local_epoch)。
+        gradient_state = None
+        if return_gradient and self._dspodfl_enabled:
+            gradient_state = {}
+            post_train_state = self._model.state_dict()
+            # 梯度归一化因子: 将多epoch梯度转换为单epoch等效梯度
+            grad_normalization_factor = max(self._num_local_epoch, 1)
+            for key in self._pre_train_state.keys():
+                grad = (self._pre_train_state[key].float().to(self._device) -
+                        post_train_state[key].float().to(self._device))
+                # 归一化梯度 + 梯度裁剪 (防止梯度爆炸)
+                grad = grad / grad_normalization_factor
+                grad = self._clip_gradient(grad, self._dspodfl_max_grad_norm)
+                gradient_state[key] = grad.cpu()
+
+        # 训练完成后将模型移回 CPU, 释放 GPU 显存
+        self._model.cpu()
+        if self._device.type == "cuda":
+            torch.cuda.empty_cache()
+        self.logger.info(
+            f"完成第{self._communication_round}轮训练 | avg_loss={avg:.4f}",
+            extra={"tag": "本地训练"},
+        )
+
+        if return_gradient:
+            return avg, gradient_state
+        return avg
+
+    def test(self, test_mode: bool = False) -> float:
+        if test_mode or self._testset is None:
+            return 0.0
+        self._model.to(self._device)
+        self._model.eval()
+        loader = DataLoader(self._testset, batch_size=3000, shuffle=False)
+        correct = 0
+        with torch.no_grad():
+            for x, y in loader:
+                x, y = x.to(self._device), y.to(self._device)
+                out = self._model(x)
+                pred = torch.max(out, 1)[1]
+                correct += (pred == y).sum().item()
+        acc = correct / len(self._testset)
+        # 测试完成后将模型移回 CPU, 释放 GPU 显存
+        self._model.cpu()
+        if self._device.type == "cuda":
+            torch.cuda.empty_cache()
+        return acc
+
+    # ---------- DFedAvg 聚合 ----------
+    def dfed_avg(self):
+        """DFedAvg 聚合: 邻居模型按样本数加权平均.
+
+        模型从磁盘加载到 GPU, 聚合完成后立即释放并删除磁盘文件.
+
+        聚合权重类型 (由 client.aggregation_weight 配置):
+          - "total": 使用客户端训练集总大小 N (默认, 原 DFedAvg)
+          - "subset": 使用本轮实际训练的子集样本数 D(t) (需子集构造开启, 否则等价于 total)
+
+        Returns:
+            valid_neighbors: 本轮参与聚合的有效邻居 NeighborInfo 列表
+        """
+        self.logger.info(
+            f"开始 DFedAvg | 本轮开始时间={self._start_time:.4f} | "
+            f"信箱状态: {self.mailbox.get_storage_summary()}",
+            extra={"tag": "DFedAvg"},
+        )
+        valid_neighbors = self.mailbox.get_valid_neighbor_info(self._start_time)
+        if len(valid_neighbors) == 0:
+            self.logger.info("无有效邻居模型, 仅用本地模型", extra={"tag": "DFedAvg"})
+            return valid_neighbors
+
+        for nb in valid_neighbors:
+            # 显示聚合权重: 子集样本数 (若启用) vs 总样本数
+            weight_info = ""
+            if self._aggregation_weight == "subset" and nb.subset_num is not None:
+                weight_info = f" | 子集样本={nb.subset_num}"
+            self.logger.info(
+                f"  选用邻居 Client{nb.sender_id:05d} | recv_time={nb.recv_time:.4f} | "
+                f"comm_round={nb.comm_round} | data_num={nb.data_num}{weight_info}",
+                extra={"tag": "DFedAvg"},
+            )
+
+        # 本地模型移到 GPU, 保存 state_dict 引用
+        self._model.to(self._device)
+        local_state = self._model.state_dict()
+
+        # 根据聚合权重类型选择本地权重
+        if self._aggregation_weight == "subset":
+            local_weight = self.get_real_trainset_size()  # 本轮实际训练子集大小 D(t)
+        else:
+            local_weight = self._trainsetSize  # 训练集总大小 N
+        data_sizes = [local_weight]
+        neighbor_models_on_device = []
+        # 持有旧模型引用, 用于聚合后释放
+        old_model = self._model
+        try:
+            for nb in valid_neighbors:
+                nb_model_cpu = nb.load_model()  # 从磁盘加载到 CPU
+                nb_model_cpu.to(self._device)    # 移到 GPU
+                neighbor_models_on_device.append(nb_model_cpu)
+                # 根据聚合权重类型选择邻居权重
+                if self._aggregation_weight == "subset" and nb.subset_num is not None:
+                    nb_weight = nb.subset_num  # 使用子集样本数 D(t)
+                else:
+                    nb_weight = nb.data_num  # 使用训练集总大小 N
+                data_sizes.append(nb_weight)
+
+            # 子集构造: 提取邻居原型供下一轮构造使用
+            if self._subset_constructor is not None:
+                neighbor_protos = []
+                data_sizes_for_proto = [self._trainsetSize]
+                for nb in valid_neighbors:
+                    if nb.prototypes is not None:
+                        neighbor_protos.append(nb.prototypes)
+                        data_sizes_for_proto.append(nb.data_num)
+                self._cached_neighbor_protos = neighbor_protos
+                self._cached_data_sizes = data_sizes_for_proto
+
+            total_samples = sum(data_sizes)
+
+            # BFS 树置换对齐 (若启用): 非父邻居对齐到父节点最新缓存模型
+            if self._bfs_aligner is not None:
+                parent_id = self._bfs_aligner.get_parent_id(self._client_id)
+                if parent_id is not None:
+                    for i, nb in enumerate(valid_neighbors):
+                        # 父节点本身是锚点, 不对齐
+                        if nb.sender_id == parent_id:
+                            continue
+                        aligned = self._bfs_aligner.align_neighbor(
+                            client_id=self._client_id,
+                            neighbor_model=neighbor_models_on_device[i],
+                            prune_mask=None,
+                            mailbox=self.mailbox)
+                        if aligned is not None:
+                            neighbor_models_on_device[i].cpu()
+                            neighbor_models_on_device[i] = aligned.to(self._device)
+                            self.logger.info(
+                                f"  对齐邻居 Client{nb.sender_id:05d} → 父节点 Client{parent_id:05d}",
+                                extra={"tag": "DFedAvg-Align"},
+                            )
+                        else:
+                            self.logger.info(
+                                f"  跳过对齐 Client{nb.sender_id:05d} (父节点 Client{parent_id:05d} 无缓存模型)",
+                                extra={"tag": "DFedAvg-Align"},
+                            )
+
+            # 加权平均
+            agg_state = {}
+            for key in local_state.keys():
+                local_val = local_state[key].float().to(self._device)
+                agg = local_val * data_sizes[0]
+                for i, nb in enumerate(valid_neighbors):
+                    nb_val = neighbor_models_on_device[i].state_dict()[key].float().to(self._device)
+                    agg = agg + nb_val * data_sizes[i + 1]
+                agg_state[key] = agg / total_samples
+
+            # 释放 local_state (持有旧模型 GPU tensor 引用)
+            del local_state
+
+            # 应用到新模型
+            agg_model = init_model(self._model_name, self._num_class,
+                                   self._image_channel, pan_cfg=self._pan_cfg)
+            agg_model.to(self._device)
+            agg_model.load_state_dict(agg_state)
+
+            # 释放 agg_state (聚合中间结果, 已在 load_state_dict 后无用)
+            del agg_state
+
+            # 释放旧模型显存 (先移到 CPU 再删除)
+            old_model.cpu()
+            del old_model
+            # 释放旧优化器 (持有旧模型参数的 momentum buffer 等 GPU 状态)
+            if self._optimizer is not None:
+                del self._optimizer
+            self._optimizer = None
+
+            self._model = agg_model
+            # 重建优化器绑定新模型参数
+            self._optimizer = torch.optim.SGD(
+                self._model.parameters(), lr=self._lr, momentum=self._momentum)
+            if self._device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        finally:
+            # 释放邻居模型: 先移回 CPU, 再清理 GPU 显存
+            for m in neighbor_models_on_device:
+                m.cpu()
+            del neighbor_models_on_device
+            if self._device.type == "cuda":
+                torch.cuda.empty_cache()
+            # 删除磁盘上的模型文件
+            for nb in valid_neighbors:
+                nb.release_model()
+
+        self.logger.info(
+            f"DFedAvg 完成 | 聚合 {len(valid_neighbors)} 个邻居 | 总样本 {total_samples}",
+            extra={"tag": "DFedAvg"},
+        )
+        return valid_neighbors
+
+    def update_communication_round(self):
+        self._communication_round += 1
+        self._round_time.append(self._start_time)
+
+    def mark_round_sent(self, round_num: int):
+        """标记某轮已发送, 防止重复广播."""
+        self._sent_rounds.add(round_num)
+
+    def has_sent_round(self, round_num: int) -> bool:
+        """检查某轮是否已发送过."""
+        return round_num in self._sent_rounds
+
+    def add_bytes_sent(self, num_bytes: int):
+        """累计发送字节数."""
+        self._total_bytes_sent += num_bytes

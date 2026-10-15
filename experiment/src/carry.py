@@ -1,0 +1,939 @@
+# src/carry.py
+"""事件驱动异步 DFL 仿真器（迁移自 Energy_DFL Carry + 新增 P2P 通信失效）.
+
+事件类型与优先级（同时间下数值小先处理）:
+  TRAIN_FINISH(0) > MODEL_ARRIVE(1) > TRAIN_START(2) > RECORD(3)
+P2P 通信: 每个客户端向所有邻居广播模型, Gilbert-Elliott 决定每条链路是否丢包.
+"""
+
+import heapq
+import os
+import random
+import copy
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import List, Dict, Any, Optional
+
+import numpy as np
+import torch
+
+from src.client import AsyncDFLClient
+from src.communication import NeighborInfo
+from src.config_loader import resolve_method
+from src.data_loader import load_cifar10, dirichlet_partition, visualize_distribution, save_distribution_excel
+from src.link_quality import LinkQualityModel
+from src.logger import setup_carry_logger, setup_record_logger, setup_client_logger
+from src.models import init_model
+from src.record import Recorder
+from src.set_connect_matrix import ConnectivityMatrix
+from src.time_estimator import get_model_size_bytes
+from src.utils import Set_ClientName, Get_ClientID, assign_dataset
+from src.barrier_evaluator import BarrierRecorder, validate_barrier_config
+
+
+class EventType(Enum):
+    TRAIN_START = 2
+    MODEL_ARRIVE = 1
+    TRAIN_FINISH = 0
+    RECORD = 3
+
+
+@dataclass(order=True)
+class Event:
+    time: float
+    priority: int
+    seq: int
+    etype: Any = field(compare=False)
+    client_id: int = field(compare=False, default=0)
+    src: int = field(compare=False, default=-1)
+    dst: int = field(compare=False, default=-1)
+    payload: Any = field(compare=False, default=None)
+
+
+class AsyncDFLSimulator:
+    """异步 DFL 事件驱动仿真器."""
+
+    def __init__(self, config: dict, result_dir: str):
+        self.config = config
+        self.result_dir = result_dir
+        os.makedirs(result_dir, exist_ok=True)
+
+        # 方法层选择 (none/pan/subset): 互斥校验 + PAN 自动导入与自动模型绑定
+        # 幂等, 必须在所有下游读取 config["system"]["model"] 之前完成
+        self._method = resolve_method(self.config)
+
+        sys_cfg = config["system"]
+        cli_cfg = config["client"]
+        exp_cfg = config.get("experiment", {})
+        self.seed = sys_cfg.get("i_seed", 42)
+        self.n = sys_cfg["num_client"]
+        self.num_round = sys_cfg.get("num_round", 100)
+        # 截止期限 (真实程序运行时间, 秒): 超过则强制停止; 0=不限
+        self.deadline_seconds = float(sys_cfg.get("deadline_hours", 0)) * 3600
+        self.record_train_finish_interval = int(sys_cfg.get("record_train_finish_interval", 1))
+        self.test_mode = exp_cfg.get("test_mode", False)
+        device_str = sys_cfg.get("device", "cpu")
+        self.device = torch.device(device_str)
+
+        np.random.seed(self.seed)
+        torch.manual_seed(self.seed)
+        random.seed(self.seed)
+
+        # 数据
+        data_dir = sys_cfg.get("data_dir", "../data")
+        # 相对路径相对 experiment 目录解析 (兼容服务器绝对路径与本地相对路径)
+        if not os.path.isabs(data_dir):
+            experiment_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            data_dir = os.path.join(experiment_dir, data_dir)
+        alpha = sys_cfg.get("non_iid_alpha", 0.5)
+        if not self.test_mode:
+            trainset, testset = load_cifar10(data_dir, download=False)
+            self.partition, self.class_distribution = dirichlet_partition(
+                trainset, self.n, alpha, seed=self.seed)
+            self.testset = testset
+            fig_dir = os.path.join(result_dir, "figures")
+            visualize_distribution(self.class_distribution, fig_dir, alpha,
+                                    dataset_name=sys_cfg.get("dataset", "CIFAR10"))
+            dist_excel_path = os.path.join(result_dir, "CarryLog",
+                                           f"Clients_class_distribution_Dirichlet_{alpha}.xlsx")
+            os.makedirs(os.path.dirname(dist_excel_path), exist_ok=True)
+            save_distribution_excel(self.class_distribution, dist_excel_path, alpha)
+        else:
+            self.partition = None
+            self.class_distribution = None
+            # test_mode 下若开启壁垒评估或对齐, 仍需加载测试集
+            analysis_cfg = config.get("analysis", {})
+            if analysis_cfg.get("barrier", False) or analysis_cfg.get("align", False):
+                _, testset = load_cifar10(data_dir, download=False)
+                self.testset = testset
+            else:
+                self.testset = None
+
+        # 拓扑
+        self.cm = ConnectivityMatrix(
+            num_clients=self.n,
+            topology_type=sys_cfg.get("topology_type", "random"),
+            connected_matrix_density=sys_cfg.get("connected_matrix_density", 0.2),
+            grid_rows=sys_cfg.get("grid_rows"),
+            grid_cols=sys_cfg.get("grid_cols"),
+            target_spectral_gap=sys_cfg.get("target_spectral_gap"),
+            seed=self.seed,
+        )
+        self.cm.visualize(os.path.join(result_dir, "connected_matrix.png"))
+        self.cm.print_topology()
+        np.save(os.path.join(result_dir, "adjacency_matrix.npy"), self.cm.get_adjacency_matrix())
+
+        # 链路质量 (传入模型大小用于计算传输延迟)
+        lq_cfg = config.get("link_quality", {})
+        num_class, image_dim, image_channel = assign_dataset(sys_cfg.get("dataset", "CIFAR10"))
+        tmp_model = init_model(sys_cfg.get("model", "AlexCifarNet"), num_class, image_channel)
+        self._model_size_full = get_model_size_bytes(tmp_model)
+        model_size_for_link = self._model_size_full
+        # 分配客户端链路等级 (Low/Medium/High), 按 client_level_ratio 比例
+        level_ratio = config.get("client_level_ratio",
+                                 {"Low": 0.3, "Medium": 0.5, "High": 0.2})
+        self._client_levels = self._assign_levels(level_ratio)
+        self.link_quality = LinkQualityModel(
+            self.cm.get_adjacency_matrix(), lq_cfg, seed=self.seed,
+            model_size_bytes=model_size_for_link,
+            client_levels=self._client_levels)
+
+        # 日志 (必须在 DSpodFL 初始化之前, 因为 DSpodFL 配置加载需要日志)
+        self.carry_logger = setup_carry_logger(result_dir)
+        self.record_logger = setup_record_logger(result_dir)
+
+        # 算法选择 (DFedAvg / DFedSAM / DSpodFL / DSGD)
+        self._algorithm = config.get("algorithm", "dfedavg").lower()
+        self._dspodfl_enabled = (self._algorithm == "dspodfl")
+        self._dspodfl_cfg = None
+        self._sam_cfg = None
+
+        # DSpodFL 配置 (双偶发性去中心化联邦学习)
+        if self._dspodfl_enabled:
+            import yaml as _yaml
+            dspodfl_cfg_path = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "config", "config_dspodfl.yaml")
+            with open(dspodfl_cfg_path, "r", encoding="utf-8") as f:
+                self._dspodfl_cfg = _yaml.safe_load(f)
+            self.carry_logger.info(
+                f"算法: DSpodFL | client_activation={self._dspodfl_cfg.get('client_activation_mode', 'uniform')} | "
+                f"activation_prob={self._dspodfl_cfg.get('activation_prob', 0.8)} | "
+                f"link_mode={self._dspodfl_cfg.get('link_activation_mode', 'node_dependent')} | "
+                f"lr_schedule={self._dspodfl_cfg.get('lr_schedule', 'inverse')}",
+                extra={"tag": "算法选择"},
+            )
+
+        # DFedSAM 配置
+        if self._algorithm == "dfedsam":
+            import yaml as _yaml
+            sam_cfg_path = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "config", "config_dfedsam.yaml")
+            with open(sam_cfg_path, "r", encoding="utf-8") as f:
+                self._sam_cfg = _yaml.safe_load(f)
+            # 输出 DFedSAM 配置到结果目录
+            sam_out = os.path.join(self.result_dir, "config_dfedsam.yaml")
+            import shutil as _shutil
+            _shutil.copy2(sam_cfg_path, sam_out)
+            self.carry_logger.info(
+                f"算法: DFedSAM | rho={self._sam_cfg.get('rho', 0.05)} | "
+                f"eta={self._sam_cfg.get('eta', 0.0)} | "
+                f"use_asam={self._sam_cfg.get('use_asam', False)} | "
+                f"lr_schedule={self._sam_cfg.get('lr_schedule', 'constant')} | "
+                f"配置已输出到 {sam_out}",
+                extra={"tag": "算法选择"},
+            )
+        elif self._algorithm == "dsgd":
+            # DSGD: 强制 local_epoch=1
+            config.setdefault("client", {})["num_local_epoch"] = 1
+            self.carry_logger.info(
+                "算法: DSGD (local_epoch=1 的 DFedAvg)",
+                extra={"tag": "算法选择"},
+            )
+        else:
+            self.carry_logger.info(
+                f"算法: {self._algorithm.upper()}",
+                extra={"tag": "算法选择"},
+            )
+
+        # PAN 位置感知神经元 (可选, 与子集构造互斥)
+        # 细节参数由 config/config_pan.yaml 自动导入 (见 resolve_method),
+        # 此处只负责输出摘要并把配置随结果导出
+        self._pan_enabled = bool(self.config.get("pan", {}).get("enabled", False))
+        self._pan_cfg = (self.config.get("pan", {}).get("params")
+                         if self._pan_enabled else None)
+        if self._pan_enabled and self._pan_cfg is not None:
+            from src.pan import PANConfig
+            pan_out = os.path.join(self.result_dir, "config_pan.yaml")
+            PANConfig.from_dict(self._pan_cfg).save_yaml(pan_out)
+            self.carry_logger.info(
+                f"方法: PAN (位置感知神经元) | "
+                f"模型={self.config['pan'].get('base_model')} → {self.config['pan'].get('model')} | "
+                f"pe_way={self._pan_cfg.get('pe_way')} | pe_t={self._pan_cfg.get('pe_t')} | "
+                f"pe_op={self._pan_cfg.get('pe_op')} | pe_alpha={self._pan_cfg.get('pe_alpha')} | "
+                f"pe_ratio={self._pan_cfg.get('pe_ratio')} | 配置已输出到 {pan_out}",
+                extra={"tag": "算法选择"},
+            )
+
+        # 客户端
+        self._init_clients()
+        level_dist = {lv: self._client_levels.count(lv) for lv in ["Low", "Medium", "High"]}
+        self.carry_logger.info(
+            f"链路质量模型 | Gilbert-Elliott 分级客户端 | "
+            f"模型大小={self._model_size_full / 1024:.2f}KB | "
+            f"传输模型大小={model_size_for_link / 1024:.2f}KB | "
+            f"等级分布={level_dist}",
+            extra={"tag": "链路质量"},
+        )
+
+        # 记录器 (传入 client_names 用于 Excel 列命名, 对齐 Energy_DFL)
+        client_names = [Set_ClientName(i) for i in range(self.n)]
+        self.recorder = Recorder(result_dir, self.n, client_names=client_names)
+
+        # 分析指标记录器 (可选, 根据配置开启)
+        analysis_cfg = config.get("analysis", {})
+        # 校验壁垒参数: 若 config 存在 barrier_* 字段且与内置常量不一致则抛异常
+        validate_barrier_config(analysis_cfg)
+        self._barrier_recorder = None
+        self._barrier_interval = 0.0
+        self._last_barrier_time = -float('inf')
+        self._barrier_deadline_logged = False  # 截止时间首次触发日志标志
+        if analysis_cfg.get("barrier", False):
+            # 壁垒参数全部从 barrier_evaluator.py 内置常量读取
+            from src.barrier_evaluator import BARRIER_INTERVAL
+            self._barrier_recorder = BarrierRecorder(result_dir, client_names)
+            self._barrier_interval = float(BARRIER_INTERVAL)
+
+        # BFS 树置换对齐器 (可选, 固定中心节点 + 逐层激活匹配)
+        self._bfs_aligner = None
+        if analysis_cfg.get("align", False):
+            from src.aligners.bfs_tree import BFSTreeAligner
+            from src.aligners.center_selector import select_center
+
+            # 准备训练集大小
+            train_sizes = [c._trainsetSize for c in self.clients]
+            center = select_center(self.cm.get_adjacency_matrix(), train_sizes)
+
+            # 准备探针输入 (从测试集取 32 样本用于激活提取)
+            probe_input = None
+            if self.testset is not None:
+                from torch.utils.data import DataLoader
+                loader = DataLoader(self.testset, batch_size=32, shuffle=False)
+                probe_input, _ = next(iter(loader))
+
+            self._bfs_aligner = BFSTreeAligner(
+                adj=self.cm.get_adjacency_matrix(),
+                center=center,
+                train_sizes=train_sizes,
+                device=self.device,
+                probe_input=probe_input)
+
+            # 注入到所有客户端
+            for c in self.clients:
+                c.set_bfs_aligner(self._bfs_aligner)
+
+            parent_map = {i: p for i, p in enumerate(self._bfs_aligner.parent) if p is not None}
+            self.carry_logger.info(
+                f"BFS 树对齐已启用 | 算法=LayerwiseActivation (禁止跨层) | "
+                f"中心节点=Client{center:05d} | 父节点映射={parent_map}",
+                extra={"tag": "对齐"},
+            )
+
+        # 子集构造器 (可选, 动态配比两阶段筛选 + 自适应初始比例)
+        # 每个客户端创建独立实例, 确保有各自的 ρ₀ⁱ
+        self._subset_constructors: List = []  # 每个客户端独立的构造器
+        self._subset_stats_recorder = None
+        if config.get("subset_construct", {}).get("enabled", False):
+            from src.subset_constructor.config import SubsetConfig
+            from src.subset_constructor.constructor import SubsetConstructor
+
+            subset_cfg_path = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "config", "config_subset.yaml")
+            subset_cfg = SubsetConfig.from_yaml(subset_cfg_path)
+
+            num_classes = self.clients[0]._num_class if self.clients else 10
+
+            # 输出子集配置到结果目录
+            subset_out = os.path.join(self.result_dir, "config_subset.yaml")
+            subset_cfg.save_yaml(subset_out)
+
+            # 初始化统计记录器 (所有客户端共享同一个 Excel 文件)
+            stats_path = os.path.join(self.result_dir, "subset_stats.xlsx")
+            from src.subset_constructor.stats_recorder import SubsetStatsRecorder
+            self._subset_stats_recorder = SubsetStatsRecorder(
+                out_path=stats_path, num_classes=num_classes, logger=self.carry_logger)
+
+            # 为每个客户端创建独立的 SubsetConstructor 实例
+            rho0_summaries = []
+            for c in self.clients:
+                constructor = SubsetConstructor(
+                    config=subset_cfg, num_classes=num_classes,
+                    device=self.device, logger=c.logger)  # 使用客户端自己的日志
+                # 注入统计记录器
+                constructor.set_stats_recorder(
+                    self._subset_stats_recorder,
+                    client_id=c.get_client_id(),
+                    client_name=c.get_client_name(),
+                )
+                # 注入到客户端
+                c.set_subset_constructor(constructor, num_classes)
+                self._subset_constructors.append(constructor)
+
+                # 预计算自适应初始比例 ρ₀ⁱ (基于客户端本地数据标签)
+                if not self.test_mode and c._trainset is not None:
+                    rho0_info = constructor.precompute_adaptive_rho0(c._trainset)
+                    if rho0_info is not None:
+                        rho0_summaries.append(rho0_info)
+
+            # ===== 总日志: 各客户端初始化 ρ₀ⁱ 说明 =====
+            self.carry_logger.info(
+                f"子集构造已启用 | T={subset_cfg.T} | "
+                f"ρ_min={subset_cfg.rho_min} | ρ_max={subset_cfg.rho_max} | "
+                f"entropy_bins={subset_cfg.entropy_bins} | "
+                f"K={num_classes} | 配置已输出到 {subset_out}",
+                extra={"tag": "子集构造"},
+            )
+            if rho0_summaries:
+                self.carry_logger.info(
+                    "=" * 80,
+                    extra={"tag": "自适应初始比例"},
+                )
+                self.carry_logger.info(
+                    f"各客户端自适应初始比例 ρ₀ⁱ 汇总 (共 {len(rho0_summaries)} 个客户端):",
+                    extra={"tag": "自适应初始比例"},
+                )
+                self.carry_logger.info(
+                    f"  {'客户端':<12} | {'H_norm':>8} | {'非空类':>6} | {'N':>6} | {'ρ₀ⁱ':>8} | {'偏斜度':>8}",
+                    extra={"tag": "自适应初始比例"},
+                )
+                self.carry_logger.info(
+                    f"  {'-'*12}-+-{'-'*8}-+-{'-'*6}-+-{'-'*6}-+-{'-'*8}-+-{'-'*8}",
+                    extra={"tag": "自适应初始比例"},
+                )
+                # 按 rho_0 升序排列 (偏斜严重的在前)
+                for info in sorted(rho0_summaries, key=lambda x: x["rho_0"]):
+                    skew_label = ("严重偏斜" if info["H_norm"] < 0.3
+                                  else "中等偏斜" if info["H_norm"] < 0.7
+                                  else "较均匀")
+                    self.carry_logger.info(
+                        f"  {info['client_name']:<12} | {info['H_norm']:>8.4f} | "
+                        f"{info['n_nonempty']:>4}/{num_classes:<2} | {info['n_total']:>6} | "
+                        f"{info['rho_0']:>8.4f} | {skew_label:>8}",
+                        extra={"tag": "自适应初始比例"},
+                    )
+                rho0_values = [info["rho_0"] for info in rho0_summaries]
+                self.carry_logger.info(
+                    f"  {'-'*12}-+-{'-'*8}-+-{'-'*6}-+-{'-'*6}-+-{'-'*8}-+-{'-'*8}",
+                    extra={"tag": "自适应初始比例"},
+                )
+                self.carry_logger.info(
+                    f"  统计: min={min(rho0_values):.4f} | max={max(rho0_values):.4f} | "
+                    f"mean={sum(rho0_values)/len(rho0_values):.4f} | "
+                    f"方差={sum((x-sum(rho0_values)/len(rho0_values))**2 for x in rho0_values)/len(rho0_values):.6f}",
+                    extra={"tag": "自适应初始比例"},
+                )
+                self.carry_logger.info(
+                    "=" * 80,
+                    extra={"tag": "自适应初始比例"},
+                )
+
+        # DSpodFL: 输出配置到结果目录
+        if self._dspodfl_enabled and self._dspodfl_cfg is not None:
+            dspodfl_cfg_path = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "config", "config_dspodfl.yaml")
+            dspodfl_out = os.path.join(self.result_dir, "config_dspodfl.yaml")
+            import shutil as _shutil
+            _shutil.copy2(dspodfl_cfg_path, dspodfl_out)
+            self.carry_logger.info(f"DSpodFL 配置已输出到 {dspodfl_out}", extra={"tag": "DSpodFL配置"})
+
+        # 事件队列
+        self.event_queue: List[Event] = []
+        self.seq_counter = 0
+        self.event_count = 0
+        self.stats = {"TRAIN_START": 0, "TRAIN_FINISH": 0, "MODEL_ARRIVE": 0, "RECORD": 0}
+        self._train_finish_count = 0
+
+        # 初始化事件
+        self._init_events()
+
+        self.carry_logger.info(
+            f"事件驱动异步 DFL 模拟开始 | 客户端数={self.n} | num_round={self.num_round} | "
+            f"record_train_finish_interval={self.record_train_finish_interval} | test_mode={self.test_mode}",
+            extra={"tag": "总流程"},
+        )
+
+    def _init_clients(self):
+        self.clients: List[AsyncDFLClient] = []
+        self.client_loggers = []
+        cli_cfg = self.config["client"]
+        compute_levels = self._assign_levels(
+            self.config["system"].get("Compute_LevelRate", {"Low": 0.3, "Medium": 0.4, "High": 0.3}))
+        # 传输等级 = 链路等级 (统一使用 client_level_ratio 分配)
+        trans_levels = self._client_levels
+
+        for i in range(self.n):
+            init_seed = self.seed + i + 1000
+            client = AsyncDFLClient(
+                client_id=i, model_name=self.config["system"]["model"],
+                dataset_name=self.config["system"]["dataset"],
+                batch_size=cli_cfg["batch_size"], num_local_epoch=cli_cfg["num_local_epoch"],
+                lr=cli_cfg["lr"], momentum=cli_cfg["momentum"],
+                device=self.device, config=self.config, result_dir=self.result_dir,
+                init_seed=init_seed,
+            )
+            client.set_compute_level(compute_levels[i])
+            client.set_transport_level(trans_levels[i])
+
+            # DSpodFL: 注入配置和邻居度数信息
+            if self._dspodfl_enabled and self._dspodfl_cfg is not None:
+                client.set_dspodfl_config(self._dspodfl_cfg, enabled=True)
+                # 计算邻居度数 (用于 Metropolis-Hastings 权重)
+                neighbors_i = self.cm.get_neighbors(i)
+                degree_i = len(neighbors_i)
+                neighbor_degrees = {}
+                for j in neighbors_i:
+                    neighbor_degrees[j] = len(self.cm.get_neighbors(j))
+                client.set_neighbor_degrees(neighbor_degrees, degree_i)
+
+            # DFedSAM: 注入 SAM 配置
+            if self._algorithm == "dfedsam" and self._sam_cfg is not None:
+                client.set_sam_config(self._sam_cfg, enabled=True)
+
+            # PAN: 显式注入配置 (客户端初始化时已按同一份参数为模型注入位置编码,
+            # 此处调用不会重建模型, 仅用于补齐校验与日志)
+            if self._pan_enabled and self._pan_cfg is not None:
+                client.set_pan_config(self._pan_cfg, enabled=True)
+
+            if not self.test_mode:
+                name = Set_ClientName(i)
+                client.load_trainset(self.partition[name])
+                client.load_testset(self.testset)
+            else:
+                client._trainsetSize = int(np.random.randint(500, 2000))
+
+            self.clients.append(client)
+            self.client_loggers.append(setup_client_logger(i, self.result_dir))
+
+    def _assign_levels(self, level_rate: dict) -> List[str]:
+        levels = list(level_rate.keys())
+        weights = list(level_rate.values())
+        return random.choices(levels, weights=weights, k=self.n)
+
+    def _init_events(self):
+        for i in range(self.n):
+            self._push_event(Event(
+                time=0.0, priority=EventType.TRAIN_START.value, seq=0,
+                etype=EventType.TRAIN_START, client_id=i))
+
+    def _push_event(self, event: Event):
+        event.seq = self.seq_counter
+        self.seq_counter += 1
+        heapq.heappush(self.event_queue, event)
+
+    def run(self) -> dict:
+        """运行仿真主循环.
+
+        终止语义: 所有客户端都至少完成 num_round 轮才停止.
+        快设备完成 num_round 后继续训练 (不空闲等待), 直至最慢设备也达到 num_round.
+        截止期限: 真实程序运行时间超过 deadline_hours 时强制停止.
+        """
+        max_events = self.num_round * self.n * 40
+        progress_log_interval = max(1, self.num_round // 20)
+        last_progress_round = 0
+        import time as _real_time
+        sim_start_wall = _real_time.time()
+
+        while self.event_queue and self.event_count < max_events:
+            # 截止期限检查: 真实运行时间超过则强制停止
+            if self.deadline_seconds > 0:
+                elapsed_wall = _real_time.time() - sim_start_wall
+                if elapsed_wall > self.deadline_seconds:
+                    self.carry_logger.warning(
+                        f"[DEADLINE] 真实运行时间 {elapsed_wall:.0f}s 超过截止期限 "
+                        f"{self.deadline_seconds:.0f}s ({self.deadline_seconds/3600:.1f}h), "
+                        f"强制停止 | 已完成事件 {self.event_count} | "
+                        f"客户端轮次范围 [{min(c.get_communication_round() for c in self.clients)}, "
+                        f"{max(c.get_communication_round() for c in self.clients)}]",
+                        extra={"tag": "总流程"},
+                    )
+                    break
+
+            event = heapq.heappop(self.event_queue)
+            self.event_count += 1
+
+            if event.etype == EventType.TRAIN_START:
+                self._handle_train_start(event)
+            elif event.etype == EventType.TRAIN_FINISH:
+                self._handle_train_finish(event)
+            elif event.etype == EventType.MODEL_ARRIVE:
+                self._handle_model_arrive(event)
+
+            if all(c.get_communication_round() >= self.num_round for c in self.clients):
+                break
+
+            min_round = min(c.get_communication_round() for c in self.clients)
+            if min_round - last_progress_round >= progress_log_interval:
+                last_progress_round = min_round
+                progress = min_round / self.num_round
+                elapsed = _real_time.time() - sim_start_wall
+                if progress > 0 and elapsed > 0:
+                    eta = elapsed * (1 - progress) / progress
+                    rounds = [c.get_communication_round() for c in self.clients]
+                    self.carry_logger.info(
+                        f"[PROGRESS] 进度 {progress*100:.1f}% | "
+                        f"最慢客户端 {min_round}/{self.num_round} | "
+                        f"轮次范围 [{min(rounds)}, {max(rounds)}] | "
+                        f"事件 {self.event_count} | 仿真时间 {event.time:.2f}s | "
+                        f"已运行 {elapsed:.1f}s | 预计剩余 {eta:.1f}s",
+                        extra={"tag": "进度"},
+                    )
+
+        # 仿真结束前做最终采集
+        self._do_collect(self._current_time)
+
+        elapsed_total = _real_time.time() - sim_start_wall
+        final_rounds = [c.get_communication_round() for c in self.clients]
+        deadline_info = ""
+        if self.deadline_seconds > 0:
+            deadline_info = f" | 截止期限 {self.deadline_seconds/3600:.1f}h"
+        self.carry_logger.info(
+            f"[PROGRESS] 进度 100.0% | 总事件 {self.event_count} | "
+            f"仿真结束时间 {self._current_time:.2f}s | 实际运行 {elapsed_total:.1f}s | "
+            f"客户端轮次范围 [{min(final_rounds)}, {max(final_rounds)}] | "
+            f"平均轮次 {sum(final_rounds)/len(final_rounds):.1f}{deadline_info}",
+            extra={"tag": "进度"},
+        )
+
+        # 清理所有客户端信箱缓存 (删除磁盘临时文件)
+        for c in self.clients:
+            c.mailbox.clear_all()
+        self.carry_logger.info("信箱缓存已清理", extra={"tag": "总流程"})
+
+        summary = self._get_summary()
+        self.recorder.finalize(summary)
+        self.recorder.visualize()
+
+        best_acc, best_acc_time = self.recorder.get_best_avg_acc()
+        self.carry_logger.info(
+            f"仿真结束 | 事件数={self.event_count} | stats={self.stats} | "
+            f"历史平均最大准确率={best_acc:.4f} @ T={best_acc_time:.2f}s",
+            extra={"tag": "总流程"},
+        )
+        return summary
+
+    @property
+    def _current_time(self) -> float:
+        return self.event_queue[0].time if self.event_queue else 0.0
+
+    # ---------- 事件处理 ----------
+    def _handle_train_start(self, event: Event):
+        client = self.clients[event.client_id]
+        client.set_local_start_time(event.time)
+        self.carry_logger.info(
+            f"[TRAIN_START] Client={client.get_client_name()} | Round={client.get_communication_round()} | "
+            f"Time={event.time:.4f}",
+            extra={"tag": "训练开始"},
+        )
+        self.client_loggers[event.client_id].info(
+            f"[TRAIN_START] Round={client.get_communication_round()} | Time={event.time:.4f}",
+            extra={"tag": "训练开始"},
+        )
+        self.recorder.record_timeline(
+            client.get_client_name(), event.time, "TRAIN_START",
+            client.get_communication_round(), 0.0, "开始本地训练")
+
+        if self._dspodfl_enabled:
+            # DSpodFL: 采样偶发性指示变量 + gossip 聚合
+            neighbors = self.cm.get_neighbors(event.client_id)
+            client.sample_sporadic_indicators(neighbors)
+            client.dspodfl_avg()
+        else:
+            # DFedAvg 聚合信箱
+            client.dfed_avg()
+
+        # 训练时间估算
+        if self._dspodfl_enabled:
+            # DSpodFL: 若 v_i(k)=0 则训练时间为 0, 否则使用 FLOPs 计算实际训练时间
+            if client._v_i_k == 0:
+                train_time = 0.0
+                self.carry_logger.info(
+                    f"[DSpodFL] {client.get_client_name()} v_i(k)=0, 训练时间=0.0s (跳过计算)",
+                    extra={"tag": "训练时间"},
+                )
+            else:
+                # DSpodFL: 使用与其他算法相同的 FLOPs 时间估算
+                # 归一化时间 (1/prob_sgd) 仅用于理论分析, 不用于仿真计时
+                train_time = client.simulate_train_time()
+                self.carry_logger.info(
+                    f"[DSpodFL] {client.get_client_name()} v_i(k)=1, "
+                    f"训练时间={train_time:.4f}s (FLOPs 估算, 与其他算法一致)",
+                    extra={"tag": "训练时间"},
+                )
+        else:
+            train_time = client.simulate_train_time()
+
+        if self._dspodfl_enabled:
+            # DSpodFL: 训练并返回梯度
+            _, gradient_state = client.train(test_mode=self.test_mode, return_gradient=True)
+            client._dspodfl_gradient = gradient_state
+        else:
+            client.train(test_mode=self.test_mode)
+        client._last_train_time = train_time
+        self._push_event(Event(
+            time=event.time + train_time, priority=EventType.TRAIN_FINISH.value, seq=0,
+            etype=EventType.TRAIN_FINISH, client_id=event.client_id))
+        self.stats["TRAIN_START"] += 1
+
+    def _handle_train_finish(self, event: Event):
+        client = self.clients[event.client_id]
+        cur_round = client.get_communication_round()
+        train_time = getattr(client, "_last_train_time", 0.0)
+        self.carry_logger.info(
+            f"[TRAIN_FINISH] Client={client.get_client_name()} | Round={cur_round} | "
+            f"Time={event.time:.4f} | train_time={train_time:.4f}s",
+            extra={"tag": "训练完成"},
+        )
+        self.client_loggers[event.client_id].info(
+            f"[TRAIN_FINISH] Round={cur_round} | Time={event.time:.4f} | train_time={train_time:.4f}s",
+            extra={"tag": "训练完成"},
+        )
+        self.recorder.record_timeline(
+            client.get_client_name(), event.time, "TRAIN_FINISH",
+            cur_round, train_time, f"训练耗时 {train_time:.4f}s")
+
+        # 去重: 同一轮次只广播一次
+        if client.has_sent_round(cur_round):
+            self.carry_logger.warning(
+                f"[DUP_SKIP] {client.get_client_name()} Round={cur_round} 已发送过, 跳过广播",
+                extra={"tag": "训练完成"},
+            )
+            client.update_communication_round()
+            self.stats["TRAIN_FINISH"] += 1
+            self._train_finish_count += 1
+            if self._train_finish_count % self.record_train_finish_interval == 0:
+                self._do_collect(event.time)
+            self._push_event(Event(
+                time=event.time, priority=EventType.TRAIN_START.value, seq=0,
+                etype=EventType.TRAIN_START, client_id=event.client_id))
+            return
+
+        # DSpodFL: 应用更新方程 θ_i(k+1) = θ_i(k) + aggr_i - α(k)·g_i(k)·v_i(k)
+        if self._dspodfl_enabled:
+            gradient_state = getattr(client, "_dspodfl_gradient", None)
+            client.dspodfl_update(gradient_state=gradient_state)
+
+        # P2P 广播: 向所有邻居广播
+        neighbors = self.cm.get_neighbors(event.client_id)
+        sent = len(neighbors)
+        dropped = 0
+        delivered = 0
+        total_comm_delay = 0.0
+
+        # 获取模型副本 (接口保留, 当前不剪枝)
+        pruned_model, prune_masks, pruned_size = client.get_pruned_model()
+        client.add_bytes_sent(pruned_size * sent)  # 累计发送字节数
+
+        # 子集构造: 通信前计算本地原型附带传输 (t>=T 全量训练阶段停止)
+        client_prototypes = None
+        if client._subset_constructor is not None:
+            client._subset_constructor.set_current_time(event.time)
+            client_prototypes = client.compute_local_prototype()
+
+        # DSpodFL: 获取链路激活状态 (v̂_ij(k))
+        # 当 DSpodFL 启用时, v̂_ij(k) 是唯一的通信门控机制
+        # Gilbert-Elliott 仅用于计算传输延迟, 不用于丢包决策
+        dspodfl_link_active = {}
+        if self._dspodfl_enabled:
+            for j in neighbors:
+                dspodfl_link_active[j] = client._v_ij_k.get(j, 1)
+
+        for j in neighbors:
+            # DSpodFL: 检查链路是否激活 (v̂_ij(k) = 0 则跳过)
+            # 这是算法层面的通信门控, 优先级高于物理层丢包
+            if self._dspodfl_enabled and dspodfl_link_active.get(j, 1) == 0:
+                dropped += 1
+                self.carry_logger.info(
+                    f"[DSpodFL_DROP] {client.get_client_name()} -> Client{j:05d} | "
+                    f"Time={event.time:.4f} | v̂_ij(k)=0 (链路未激活)",
+                    extra={"tag": "模型传输"},
+                )
+                self.recorder.record_timeline(
+                    client.get_client_name(), event.time, "COMM_DROP",
+                    cur_round, 0.0, f"-> Client{j:05d} v̂_ij(k)=0")
+                continue
+
+            # 非 DSpodFL 模式: 使用 Gilbert-Elliott 决定丢包
+            if not self._dspodfl_enabled:
+                success, delay = self.link_quality.transmit(event.client_id, j)
+                if not success:
+                    dropped += 1
+                    self.carry_logger.info(
+                        f"[DROP] {client.get_client_name()} -> Client{j:05d} | Time={event.time:.4f} | 丢包",
+                        extra={"tag": "模型传输"},
+                    )
+                    self.recorder.record_timeline(
+                        client.get_client_name(), event.time, "COMM_DROP",
+                        cur_round, 0.0, f"-> Client{j:05d} 丢包")
+                    continue
+            else:
+                # DSpodFL 模式: 链路已激活, 计算传输延迟 (使用 GE 模型但强制成功)
+                _, delay = self.link_quality.transmit(event.client_id, j)
+                # 确保延迟为正
+                delay = max(delay, 1e-6)
+
+            delivered += 1
+            total_comm_delay += delay
+            arrive_time = event.time + delay
+            # 每个邻居发送独立的模型副本 + 原型 + 子集样本数
+            # 原型在传输前统一移到 CPU, 接收端按需转到本地 device, 保证多设备一致性并释放 GPU 显存
+            payload = NeighborInfo(
+                sender_id=event.client_id, data_num=client.get_trainset_size(),
+                recv_time=arrive_time, comm_round=cur_round,
+                model=copy.deepcopy(pruned_model),
+                prototypes=(copy.deepcopy(client_prototypes).cpu()
+                            if client_prototypes is not None else None),
+                subset_num=client.get_real_trainset_size(),
+            )
+            self._push_event(Event(
+                time=arrive_time, priority=EventType.MODEL_ARRIVE.value, seq=0,
+                etype=EventType.MODEL_ARRIVE, src=event.client_id, dst=j, payload=payload))
+            self.carry_logger.info(
+                f"[SEND] {client.get_client_name()} -> Client{j:05d} | delay={delay:.4f}s | "
+                f"arrival={arrive_time:.4f} | size={pruned_size}B",
+                extra={"tag": "模型传输"},
+            )
+            self.recorder.record_timeline(
+                client.get_client_name(), event.time, "COMM_SEND",
+                cur_round, delay, f"-> Client{j:05d} 延迟 {delay:.4f}s 大小 {pruned_size}B")
+        self.recorder.accumulate_communication(sent, dropped, delivered)
+        self.client_loggers[event.client_id].info(
+            f"[P2P] sent={sent} dropped={dropped} delivered={delivered} | "
+            f"comm_time={total_comm_delay:.4f}s | pruned_size={pruned_size}B",
+            extra={"tag": "模型传输"},
+        )
+
+        # DSpodFL: 计算归一化传输时间 (用于分析)
+        dspodfl_transmission_time = 0.0
+        if self._dspodfl_enabled:
+            # transmission_time = Σ_{j∈N_i: v̂_ij(k)=1} (1/p̂_ij) / |N_i|
+            active_neighbors = sum(1 for v in client._v_ij_k.values() if v == 1)
+            degree = len(neighbors)
+            if degree > 0:
+                # 简化计算: 使用平均链路概率
+                avg_prob_aggr = client.get_dspodfl_prob_aggr(-1) if active_neighbors > 0 else 1.0
+                if avg_prob_aggr > 0:
+                    dspodfl_transmission_time = active_neighbors / (avg_prob_aggr * degree)
+
+        # 记录每轮训练+通信时间
+        self.recorder.record_round_time(
+            time=event.time, client_id=event.client_id,
+            client_name=client.get_client_name(), round_num=cur_round,
+            train_time=train_time, comm_time=total_comm_delay,
+            dspodfl_transmission_time=dspodfl_transmission_time)
+
+        self.carry_logger.info(
+            f"[ROUND_TIME] {client.get_client_name()} R{cur_round} | "
+            f"train={train_time:.4f}s | comm={total_comm_delay:.4f}s | "
+            f"total={train_time + total_comm_delay:.4f}s",
+            extra={"tag": "轮次时间"},
+        )
+
+        client.update_communication_round()
+        client.mark_round_sent(cur_round)  # 标记已发送, 防止重复广播
+        self.stats["TRAIN_FINISH"] += 1
+        self._train_finish_count += 1
+
+        # 事件驱动采集: 每 N 次 TRAIN_FINISH 采集一次
+        if self._train_finish_count % self.record_train_finish_interval == 0:
+            self._do_collect(event.time)
+
+        # 调度下一轮训练
+        self._push_event(Event(
+            time=event.time, priority=EventType.TRAIN_START.value, seq=0,
+            etype=EventType.TRAIN_START, client_id=event.client_id))
+
+        # 记录事件队列快照: 展示所有客户端的当前执行顺序和时间
+        self._log_queue_snapshot(event.time, event.client_id)
+
+    def _handle_model_arrive(self, event: Event):
+        info: NeighborInfo = event.payload
+        # 用实际事件时间覆盖 recv_time, 防止调度时间与实际不一致
+        info.recv_time = event.time
+        self.clients[event.dst].mailbox.receive(info)
+        self.carry_logger.info(
+            f"[MODEL_ARRIVE] Client{event.src:05d} -> Client{event.dst:05d} | "
+            f"Time={event.time:.4f} | version={info.comm_round}",
+            extra={"tag": "模型到达"},
+        )
+        self.client_loggers[event.dst].info(
+            f"[MODEL_ARRIVE] From Client{event.src:05d} | recv_time={event.time:.4f}",
+            extra={"tag": "模型到达"},
+        )
+        self.recorder.record_timeline(
+            self.clients[event.dst].get_client_name(), event.time, "MODEL_ARRIVE",
+            info.comm_round, 0.0, f"From Client{event.src:05d}")
+        self.stats["MODEL_ARRIVE"] += 1
+
+    def _log_queue_snapshot(self, current_time: float, finished_client_id: int):
+        """记录事件队列快照: 展示所有客户端的当前执行顺序和时间.
+
+        从事件队列中提取每个客户端最早的事件 (按时间排序), 展示执行顺序.
+        格式: [QUEUE] T=60.0 | C0(R3,t=60.0) -> C1(R2,t=70.0) -> C2(R1,t=120.0)
+        """
+        # 提取每个客户端最早的事件
+        client_events = {}  # {client_id: (time, etype, round)}
+        for ev in self.event_queue:
+            cid = ev.client_id
+            if cid not in client_events or ev.time < client_events[cid][0]:
+                # 获取客户端当前轮次
+                cl_round = self.clients[cid].get_communication_round()
+                client_events[cid] = (ev.time, ev.etype.name, cl_round)
+
+        # 按事件时间排序
+        sorted_clients = sorted(client_events.items(), key=lambda x: x[1][0])
+
+        # 构建快照字符串
+        parts = []
+        for cid, (ev_time, etype_name, cl_round) in sorted_clients:
+            parts.append(f"C{cid}(R{cl_round},t={ev_time:.1f})")
+
+        finished_round = self.clients[finished_client_id].get_communication_round()
+        self.carry_logger.info(
+            f"[QUEUE] T={current_time:.1f} | "
+            f"完成: C{finished_client_id} R{finished_round} | "
+            f"队列({len(sorted_clients)}): {' -> '.join(parts)}",
+            extra={"tag": "队列快照"},
+        )
+
+    def _do_collect(self, t: float):
+        losses = []
+        accs = []
+        names = []
+        for c in self.clients:
+            ll, _ = c.get_round_loss()
+            losses.append(ll[-1] if ll else 0.0)
+            acc = c.test(test_mode=self.test_mode) if not self.test_mode else 0.0
+            accs.append(acc)
+            names.append(c.get_client_name())
+        # 通信量统计
+        comm_bytes = {c.get_client_name(): c.get_total_bytes_sent() for c in self.clients}
+        self.recorder.collect_metrics(t, losses, accs, names, comm_bytes)
+
+        Q = self.link_quality.get_Q()
+        states = self.link_quality.get_states()
+        interval_sent = self.recorder._interval_sent
+        dropped_ratio = (self.recorder._interval_dropped / interval_sent
+                         if interval_sent > 0 else 0.0)
+        self.recorder.log_link_quality(t, Q, states, dropped_ratio)
+
+        best_acc, best_acc_time = self.recorder.get_best_avg_acc()
+        self.record_logger.info(
+            f"[采集 #{self.recorder.collect_count}] Time={t:.2f}s | "
+            f"mean_loss={float(np.mean(losses)):.4f} | mean_acc={float(np.mean(accs)):.4f} | "
+            f"best_avg_acc={best_acc:.4f} @ T={best_acc_time:.2f}s | "
+            f"已写入Excel",
+            extra={"tag": "指标收集"},
+        )
+
+        # 壁垒评估 (按指定间隔采集, 超过截止时间停止)
+        if self._barrier_recorder is not None and self.testset is not None:
+            from src.barrier_evaluator import BARRIER_DEADLINE
+            if t >= BARRIER_DEADLINE:
+                if not self._barrier_deadline_logged:
+                    self.carry_logger.info(
+                        f"壁垒采集截止时间到达 T={t:.2f}s >= {BARRIER_DEADLINE}s, 停止收集",
+                        extra={"tag": "壁垒评估"},
+                    )
+                    self._barrier_deadline_logged = True
+            elif t - self._last_barrier_time >= self._barrier_interval:
+                self._barrier_recorder.evaluate(
+                    self.clients, self.testset, t, logger=self.carry_logger)
+                self._last_barrier_time = t
+
+    def _get_summary(self) -> dict:
+        rounds = [c.get_communication_round() for c in self.clients]
+        # 通信量汇总 (MB)
+        MB_FACTOR = 1024 * 1024
+        comm_summary = {}
+        for c in self.clients:
+            name = c.get_client_name()
+            total_sent_mb = c.get_total_bytes_sent() / MB_FACTOR
+            # 压缩率: 1 - 实际发送量 / (原始大小 × 发送次数)
+            # 发送次数 = 总轮次 × 邻居数
+            neighbors = self.cm.get_neighbors(c.get_client_id())
+            send_count = c.get_communication_round() * len(neighbors)
+            orig_total_mb = (c.get_model_size_original() / MB_FACTOR) * send_count if send_count > 0 else 0
+            compression_ratio = (1 - total_sent_mb / orig_total_mb) if orig_total_mb > 0 else 0
+            comm_summary[name] = {
+                "total_mb_sent": round(total_sent_mb, 4),
+                "model_size_original_mb": round(c.get_model_size_original() / MB_FACTOR, 4),
+                "send_count": send_count,
+                "compression_ratio": round(compression_ratio, 4),
+            }
+        return {
+            "experiment_name": self.config["system"].get("model", "unknown"),
+            "num_clients": self.n,
+            "num_round_configured": self.num_round,
+            "deadline_hours_configured": self.config["system"].get("deadline_hours", 0),
+            "seed": self.seed,
+            "topology_type": self.config["system"].get("topology_type", "random"),
+            "test_mode": self.test_mode,
+            "method": self._method,
+            "algorithm": self._algorithm,
+            "pan_enabled": self._pan_enabled,
+            "pan_cfg": self._pan_cfg if self._pan_enabled else None,
+            "sam_cfg": self._sam_cfg if self._algorithm == "dfedsam" else None,
+            "dspodfl_enabled": self._dspodfl_enabled,
+            "dspodfl_cfg": self._dspodfl_cfg if self._dspodfl_enabled else None,
+            "total_events": self.event_count,
+            "event_stats": self.stats,
+            "comm_stats": self.recorder.comm_stats,
+            "collect_count": self.recorder.collect_count,
+            "max_round_done": max(rounds),
+            "min_round_done": min(rounds),
+            "communication_volume": comm_summary,
+            "total_comm_mb": round(sum(c.get_total_bytes_sent() for c in self.clients) / MB_FACTOR, 4),
+        }

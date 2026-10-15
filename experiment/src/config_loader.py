@@ -1,0 +1,159 @@
+# src/config_loader.py
+"""配置加载模块：YAML 深合并 + 方法层选择解析."""
+
+import os
+import warnings
+from typing import Optional
+
+import yaml
+
+
+# --- 可选的方法层 Machine (与 algorithm 执行层并列, 互斥) ---
+# "none"  : 不使用增强方法
+# "pan"   : PAN 位置感知神经元 (CVPR 2022), 位置编码参数见 config/config_pan.yaml
+# "subset": 子集构造 (动态配比 + 两阶段筛选), 参数见 config/config_subset.yaml
+# 扩展新方法: 在此元组中加一个名字 + 新增 config/config_<name>.yaml + 在下方
+#            resolve_method 中补充对应的「自动设置」分支即可.
+VALID_METHOD_NAMES = ("none", "pan", "subset")
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    """递归深合并：override 覆盖 base."""
+    result = base.copy()
+    for k, v in override.items():
+        if k in result and isinstance(result[k], dict) and isinstance(v, dict):
+            result[k] = _deep_merge(result[k], v)
+        else:
+            result[k] = v
+    return result
+
+
+def load_config(default_path: str, override_path: Optional[str] = None) -> dict:
+    """加载默认配置，可选叠加实验组配置（深合并）.
+
+    参数:
+        default_path: 默认配置路径
+        override_path: 实验组配置路径（可选）
+    返回:
+        合并后的配置 dict
+    """
+    with open(default_path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f) or {}
+    if override_path and os.path.exists(override_path):
+        with open(override_path, "r", encoding="utf-8") as f:
+            override = yaml.safe_load(f) or {}
+        cfg = _deep_merge(cfg, override)
+    return cfg
+
+
+def _get_bool(node, key: str, default: bool = False) -> bool:
+    """从配置节点读取布尔开关 (兼容 true/false 字符串写法)."""
+    if not isinstance(node, dict):
+        return default
+    value = node.get(key, None)
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("true", "yes", "1", "on")
+
+
+def resolve_method(config: dict) -> str:
+    """解析「方法层」选择并完成自动设置 (幂等, 可重复调用).
+
+    两套写法:
+      1) 新写法 (推荐): method.name ∈ {none, pan, subset}, 优先级最高;
+         与旧开关冲突时以 method.name 为准, 另一种方法被强制关闭并给出告警.
+      2) 旧写法: 只有 pan.enabled / subset_construct.enabled;
+         此时二者同时为 true 视为配置冲突, 直接抛 ValueError 并给出修正提示.
+
+    自动设置内容 (以 pan 为例):
+      - 加载 config/config_pan.yaml (若未指定其他路径), 解析结果回填到
+        config["pan"]["params"], 供客户端与日志记录使用;
+      - 若 auto_switch_model=true, 自动把 system.model 映射为带位置编码的
+        模型变体 (如 AlexCifarNet -> AlexCifarNetPAN), 结果目录名随之体现.
+
+    Args:
+        config: 合并后的配置 dict (会被就地修改)
+
+    Returns:
+        解析后生效的方法名: "none" / "pan" / "subset"
+
+    Raises:
+        ValueError: method.name 取值非法, 或旧写法下两种方法同时开启
+    """
+    method_node = config.get("method", {})
+    if isinstance(method_node, str):  # 兼容 method: "pan" 简写
+        explicit_name = method_node.strip().lower()
+    else:
+        explicit_name = str(method_node.get("name", "none") or "none").strip().lower()
+
+    pan_cfg = config.get("pan", {}) or {}
+    subset_cfg = config.get("subset_construct", {}) or {}
+    pan_enabled = _get_bool(pan_cfg, "enabled", False)
+    subset_enabled = _get_bool(subset_cfg, "enabled", False)
+
+    if explicit_name not in VALID_METHOD_NAMES:
+        raise ValueError(
+            f"method.name 必须是 {VALID_METHOD_NAMES} 之一, 实际: {explicit_name}\n"
+            f"  - none  : 不使用增强方法\n"
+            f"  - pan   : PAN 位置感知神经元 (参数见 config/config_pan.yaml)\n"
+            f"  - subset: 子集构造 (参数见 config/config_subset.yaml)"
+        )
+
+    if explicit_name == "none":
+        # 兼容模式: 由旧开关推断
+        if pan_enabled and subset_enabled:
+            raise ValueError(
+                "PAN 与子集构造同时被开启 (pan.enabled=true 且 "
+                "subset_construct.enabled=true), 二者互斥.\n"
+                "  请二选一: \n"
+                "    使用 PAN   -> method:\n                     name: \"pan\""
+                "  (或 subset_construct.enabled: false)\n"
+                "    使用子集   -> method:\n                     name: \"subset\""
+                "  (或 pan.enabled: false)"
+            )
+        name = "pan" if pan_enabled else ("subset" if subset_enabled else "none")
+    else:
+        name = explicit_name
+        # method.name 优先级最高, 冲突时覆盖旧开关并告警
+        if name == "pan" and subset_enabled:
+            warnings.warn(
+                "method.name=\"pan\" 但 subset_construct.enabled=true, "
+                "已按 method.name 为准关闭子集构造.", stacklevel=2)
+        if name == "subset" and pan_enabled:
+            warnings.warn(
+                "method.name=\"subset\" 但 pan.enabled=true, "
+                "已按 method.name 为准关闭 PAN.", stacklevel=2)
+
+    # --- 归一化回写 (保证后续模块只读一处开关) ---
+    config["method"] = {"name": name}
+    config.setdefault("pan", {})["enabled"] = (name == "pan")
+    config.setdefault("subset_construct", {})["enabled"] = (name == "subset")
+
+    if name == "pan":
+        from src.pan import PANConfig, load_default_pan_config, resolve_pan_model_name
+
+        # 默认参数自动来自 config/config_pan.yaml;
+        # 同时允许实验组在 pan: 段直接覆写单个参数 (与 YAML 深合并习惯一致)
+        pan_config = load_default_pan_config()
+        overridable = ("pe_way", "pe_t", "pe_op", "pe_alpha", "pe_ratio",
+                       "auto_switch_model")
+        user_params = {k: v for k, v in config.get("pan", {}).items()
+                       if k in overridable}
+        if user_params:
+            pan_config = PANConfig.from_dict({**pan_config.to_dict(), **user_params})
+            config["pan"]["overrides"] = user_params
+        config["pan"]["params"] = pan_config.to_dict()
+
+        system_cfg = config.setdefault("system", {})
+        base_model = system_cfg.get("model")
+        model = resolve_pan_model_name(base_model, pan_config.auto_switch_model)
+        if model != base_model:
+            system_cfg["model"] = model
+        # 幂等: 重复调用时保留首次记录的原始模型名 (run_experiment 已调用过一次)
+        if not config["pan"].get("base_model"):
+            config["pan"]["base_model"] = base_model
+        config["pan"]["model"] = model
+
+    return name

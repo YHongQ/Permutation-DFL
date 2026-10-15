@@ -1,0 +1,53 @@
+# ======================================================================
+# 基线冒烟测试配置 (合成数据 + CPU, 与 config_smoke_pan.yaml 严格同配置)
+# ======================================================================
+# 与 PAN 冒烟的唯一差异: method.name = "none" (不使用任何增强方法, 模型保持
+# AlexCifarNet). 用于回归对照: 确认引入 PAN 分支后基线行为未被破坏.
+
+# 与 config_smoke_pan.yaml 严格同规模 (原因见该文件的「规模设定说明」):
+#   必须让仿真时间超过单次模型传输延迟, 才能统计到 MODEL_ARRIVE 并执行 DFedAvg 聚合.
+system:
+  num_client: 3
+  num_local_class: -1
+  non_iid_alpha: 0.5
+  dataset: "CIFAR10"
+  model: "AlexCifarNet"
+  i_seed: 1114
+  num_round: 20
+  deadline_hours: 0
+  res_root: "results"
+  connected_matrix_density: 0.5
+  record_train_finish_interval: 1
+  device: "cpu"
+  data_dir: "data"
+  topology_type: "exp"
+  Compute_LevelRate: {"Low": 0.2, "Medium": 0.5, "High": 0.3}
+
+client:
+  lr: 0.01
+  batch_size: 16
+  num_local_epoch: 3
+  momentum: 0.9
+  aggregation_weight: "total"
+
+experiment:
+  test_mode: false
+  shared_init: false
+
+client_level_ratio:
+  Low: 0.3
+  Medium: 0.5
+  High: 0.2
+
+analysis:
+  barrier: false
+  align: false
+
+subset_construct:
+  enabled: false
+pan:
+  enabled: false
+method:
+  name: "none"
+
+algorithm: "dfedavg"

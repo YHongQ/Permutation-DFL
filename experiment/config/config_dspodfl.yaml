@@ -1,0 +1,80 @@
+# ======================================================================
+# DSpodFL (Decentralized Sporadic Federated Learning) 配置
+# ======================================================================
+# 本文件由程序默认加载, 主配置 config_default.yaml 中 algorithm
+# 设为 "dspodfl" 时启用, 细节参数全部在此文件中定义.
+# 实验结束时本配置会随结果一起输出.
+#
+# 核心机制 (参考: https://github.com/xxx/DSpodFL):
+#   双偶发性指示变量:
+#     v_i(k) ∈ {0,1}: 客户端 i 在第 k 轮是否执行本地 SGD 计算
+#     v̂_ij(k) ∈ {0,1}: 链路 (i,j) 在第 k 轮是否激活用于通信
+#   统一更新方程:
+#     θ_i(k+1) = θ_i(k) + Σ r_ij·(θ_j(k) - θ_i(k))·v̂_ij(k) - g_i(k)·v_i(k)
+#      - 梯度 g_i(k) = θ_before - θ_after (已包含学习率影响)
+#    Metropolis-Hastings 混合权重:
+#     r_ij = 1 / (1 + max{|N_i|, |N_j|})
+#
+# 时间模型 (归一化单位, 参考论文实现):
+#    processing_time = v_i(k) / p_i
+#    transmission_time = Σ_{j∈N_i: v̂_ij(k)=1} (1/p̂_ij) / |N_i|
+#    delay = processing_time + comm_weight * transmission_time
+#
+# 注意: 当 DSpodFL 启用时, v̂_ij(k) 是唯一的通信门控机制,
+#       Gilbert-Elliott 模型仅用于计算传输延迟, 不用于丢包决策.
+
+# --- 客户端激活概率 ---
+# 每个客户端 i 的本地计算激活概率 p_i = P(v_i(k) = 1)
+# 支持两种模式:
+#   "uniform": 所有客户端使用相同的激活概率 (由 activation_prob 指定)
+#   "heterogeneous": 每个客户端独立采样激活概率 (由 activation_prob_min/max 指定范围)
+client_activation_mode: "heterogeneous"     # "uniform" 或 "heterogeneous"
+activation_prob: 0.8                  # 统一激活概率 (uniform 模式)
+activation_prob_min: 0.5             # 最小激活概率 (heterogeneous 模式)
+activation_prob_max: 0.9             # 最大激活概率 (heterogeneous 模式)
+
+# --- 链路激活概率 ---
+# 链路 (i,j) 的激活概率 p̂_ij = P(v̂_ij(k) = 1)
+# 支持两种模式:
+#   "independent": 每条链路独立采样
+#   "node_dependent": 节点相关模式, v̂_ij(k) = u_i(k) · u_j(k)
+#                    即链路可用当且仅当两端节点都活跃
+link_activation_mode: "independent"  # "independent" 或 "node_dependent"
+link_activation_prob: 0.7             # 链路独立激活概率 (independent 模式)
+
+# --- 通信权重 ---
+# comm_weight: 通信时间权重 (用于 delay 计算)
+# delay = processing_time + comm_weight * transmission_time
+comm_weight: 1.0
+
+# --- 学习率调度 ---
+# DSpodFL 收敛要求: α(k) = O(1/k^β), β ∈ (0.5, 1]
+# 支持调度类型:
+#   "constant": α(k) = lr (恒定)
+#   "inverse": α(k) = lr / (k+1)^beta (逆时间递减)
+lr_schedule: "inverse"                # "constant" 或 "inverse"
+lr_beta: 0.5                          # 逆时间递减指数 β
+
+# --- 梯度控制 ---
+# 防止梯度爆炸导致 NaN 的关键参数:
+#   max_grad_norm: 梯度裁剪阈值 (L2范数), 超过此值则按比例缩放
+#   注意: 参考实现使用单batch SGD，而当前实现使用多epoch全量训练。
+#         梯度会自动归一化 (除以 num_local_epoch)，此参数作为额外保护。
+max_grad_norm: 1.0                    # 梯度裁剪阈值 (推荐: 0.5-2.0)
+
+# --- 偶相关掉模式 ---
+# 是否允许不同客户端的 v_i(k) 相关 (模拟相关掉线)
+# "independent": 各客户端独立采样
+# "correlated": 使用高斯 Copula 模拟相关掉线
+correlation_mode: "independent"       # "independent" 或 "correlated"
+correlation_coefficient: 0.3          # 相关系数 (correlated 模式)
+
+# --- 时间模型 ---
+# 是否使用归一化时间单位 (参考论文实现)
+# true: 使用 v_i(k)/p_i 作为 processing_time
+# false: 使用 FLOPs-based 时间估算 (与其他算法一致)
+use_normalized_time: true             # 推荐 true (论文标准)
+
+# --- 日志 ---
+log:
+  verbose: true                        # 是否输出每轮偶发性状态详情

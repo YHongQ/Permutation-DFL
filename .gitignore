@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+experiment/results/
+experiment/data/
+*.log
+experiment/cache/
+.DS_Store

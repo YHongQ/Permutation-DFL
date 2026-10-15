@@ -1,0 +1,113 @@
+# ======================================================================
+# PlanE 异步去中心化联邦学习 (Async-DFL) 默认配置
+# ======================================================================
+# 基于 Energy_DFL 迁移 + 新增 Gilbert-Elliott P2P 通信失效模拟
+# 所有参数均可被实验组配置文件覆盖 (深合并)
+
+# --- 系统参数 ---
+system:
+  num_client: 10                    # 客户端数量
+  num_local_class: -1               # 每客户端本地类别数, -1=全部类别
+  non_iid_alpha: 0.3                # Dirichlet Non-IID 浓度参数; 越小越不均匀
+  dataset: "CIFAR10"                # 数据集名称
+  model: "AlexCifarNet"             # 模型名称
+  i_seed: 414                      # 全局随机种子
+  num_round: 8000                    # 每客户端最少要完成的通信轮数 (快设备会跑更多轮, 直至最慢设备达到此值)
+  deadline_hours: 20               # 仿真截止时限 (真实运行小时数), 超过则强制停止并保存结果; 0=不限
+  res_root: "results"               # 结果保存根目录
+  connected_matrix_density: 0.2     # 拓扑连接密度 (0-1, 仅 random/spectral_gap)
+  record_train_finish_interval: 1    # 每 N 次 TRAIN_FINISH 触发一次指标采集 (1=每次都采集)
+  device: "cuda:1"                     # 计算设备 (全局唯一): cpu/cuda/cuda:0
+  data_dir: "/mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/Code11/data"               # 数据根目录 (相对路径相对 experiment 目录解析; 服务器可改为绝对路径如 /home/user/data)
+
+  # 拓扑配置
+  topology_type: "exp"              # 拓扑类型: fully_connected/ring/star/grid/random/exp/spectral_gap
+  grid_rows: null                   # 网格行数 (仅 grid, null=自动)
+  grid_cols: null                   # 网格列数 (仅 grid, null=自动)
+  target_spectral_gap: null         # 目标谱隙 (仅 spectral_gap, null=0.5)
+
+  # 客户端计算能力等级比例 (Low/Medium/High)
+  # 用于计算时间模型: T_comp = D×R×C / f_i, f_i = base_freq × (1+ε), ε ∈ [-0.2, 0.2]
+  Compute_LevelRate: {"Low": 0.2, "Medium": 0.5, "High": 0.3}
+
+# --- 客户端训练 ---
+client:
+  lr: 0.01                          # 学习率
+  batch_size: 128                   # 本地训练 batch 大小
+  num_local_epoch: 5                # 本地训练 epoch 数 (控制计算量)
+  momentum: 0.9                     # SGD 动量
+
+  # DFedAvg 聚合权重类型
+  #   "total": 使用客户端训练集总大小 N (默认, 原 DFedAvg)
+  #   "subset": 使用本轮实际训练的子集样本数 D(t) (需子集构造开启, 否则等价于 total)
+  aggregation_weight: "subset"
+
+# --- 实验设置 ---
+experiment:
+  test_mode: false                  # true: 跳过数据加载和实际训练, 仅验证异步逻辑
+  shared_init: false                 # true: 所有客户端共享同一初始权重 (DFL 标准)
+
+# --- 客户端链路等级分配比例 (仅此处可调, 其余 GE 参数内置在 link_quality.py) ---
+# 总和必须 = 1.0; 同时用于 GE 链路模型和客户端传输等级分配
+client_level_ratio:
+  Low: 0.3
+  Medium: 0.5
+  High: 0.2
+
+# --- 分析指标收集 (辅助论文实验分析, 可选开启) ---
+# 开启后会在 CarryLog/ 下生成对应的 Excel 文件
+# barrier:    损失/准确率壁垒 — 客户端模型对之间线性插值路径上的壁垒, 输出 barrier_analysis.xlsx
+# align:      BFS 树置换对齐 — 固定中心节点, 非父邻居聚合前对齐到父节点模型 (逐层激活匹配, 禁止跨层)
+# 注意: 所有壁垒计算的参数 (客户端对、alpha 点数、batch、间隔、GPU) 均内置在
+#       src/barrier_evaluator.py 开头, 此处仅有 true/false 开关.
+#       若误填 sub-参数且与内置值不一致, 启动时会抛异常退出.
+#       对齐参数 (中心选取权重、匹配算法) 均内置在 src/aligners/ 下, 此处仅有开关.
+analysis:
+  barrier: false                     # 是否记录损失/准确率壁垒
+  align: false                      # 是否启用 BFS 树置换对齐 (固定中心节点, 逐层激活匹配)
+
+# --- 子集构造 (动态配比 + 两阶段筛选 + 统一初始比例) ---
+# 仅控制是否启用; 细节参数在 config/config_subset.yaml 中定义
+subset_construct:
+  enabled: false                    # 旧开关: 此处默认开启 (如需切换请优先使用 method.name)
+
+# --- PAN 位置感知神经元 (CVPR 2022) ---
+# 仅控制是否启用; 细节参数默认取自 config/config_pan.yaml (自动导入)
+# 如需针对某组实验临时改超参, 可直接在此覆写单个 pe_* 字段, 例如:
+#   pan:
+#     enabled: true
+#     pe_op: "mul"
+#     pe_alpha: 0.05
+pan:
+  enabled: false
+
+# --- 方法层选择 (增强方法互斥开关) ---
+# 与上面的 algorithm (聚合/训练策略) 是两个正交的层次:
+#   algorithm  = 怎么聚合与更新 (dfedavg / dfedsam / dspodfl / dsgd)
+#   method     = 用哪种增强手段 (pan / subset / none)
+# 可选值:
+#   "none"  : 不使用增强方法
+#   "pan"   : PAN 位置感知神经元 — 自动切换为带位置编码的模型变体,
+#             位置编码超参全部在 config/config_pan.yaml 中 (自动导入 + 自动设置)
+#   "subset": 子集构造 — 动态配比两阶段筛选, 参数全部在 config/config_subset.yaml 中
+# 优先级规则 (详见 src/config_loader.py::resolve_method):
+#   1) method.name 优先级最高; 与旧开关冲突时以它为准, 另一种方法被强制关闭并告警;
+#   2) method.name: "none" 时回退为旧开关写法 (pan.enabled / subset_construct.enabled),
+#      此时两者同时为 true 视为配置错误, 启动即报错并给出修正提示;
+#   3) 各方法的细节参数一律放在各自的 config/config_<name>.yaml 中, 不要堆在本文件.
+# 扩展新方法: 在 src/config_loader.py 的 VALID_METHOD_NAMES 中加一个名字,
+#             新建 config/config_<name>.yaml, 并在 resolve_method 中补充自动设置逻辑.
+method:
+  name: "none"
+
+# --- 算法选择 ---
+# 通过修改 algorithm 字段即可切换不同算法:
+#   "dfedavg": 标准去中心化联邦平均 (基线)
+#   "dfedsam": DFedSAM - 基于 Sharpness Aware Minimization 的去中心化联邦学习
+#   "dspodfl": DSpodFL - 双偶发性去中心化联邦学习
+#   "dsgd":    DSGD - local_epoch=1 的 DFedAvg
+# 注意: dspodfl 和 dfedsam 可同时启用 (DFedSAM + 偶发性), 此时 algorithm 设为 "dspodfl" 即可
+# algorithm: "dfedavg"                # 默认使用标准 DFedAvg
+# algorithm: "dfedsam"
+# algorithm: "dsgd"
+algorithm: "dspodfl"

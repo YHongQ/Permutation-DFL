@@ -1,0 +1,61 @@
+# ======================================================================
+# PAN (Position-Aware Neurons, 位置感知神经元) 配置
+# ======================================================================
+# 本文件由程序默认加载, 主配置 config_default.yaml 中仅通过
+#   method.name: "pan"  (或 pan.enabled: true)
+# 控制是否启用, 细节参数全部在此文件中定义.
+# 实验结束时本配置 (运行期实际生效值) 会随结果输出到 result_dir/config_pan.yaml.
+#
+# 来源: Li et al., "Federated Learning with Position-Aware Neurons", CVPR 2022
+# 参考实现: FedPAN-main/FedPAN-main/networks/pe_func.py::sin_pe_func
+#
+# 论文定义 (第 3.2 节, Eq.2 - Eq.5):
+#   PAN+ (加性, pe_op="add"):  h_l = f(W_l·h_{l-1} + b_l + e_l)
+#   PAN◦ (乘性, pe_op="mul"):  h_l = f((W_l·h_{l-1} + b_l) ⊙ e_l)
+#   PAN+: e_{l,j} = A · sin(2π·T·j/J)      ∈ [-A, A]
+#   PAN◦: e_{l,j} = 1 + A · sin(2π·T·j/J)  ∈ [1-A, 1+A]
+#   其中 j ∈ {0,1,...,J-1} 为神经元位置索引 (卷积网络即通道索引),
+#        T = pe_t 为周期, A = pe_alpha 为幅度.
+#   T → 0 或 A = 0 时, PAN 退化为普通神经元 (与基线完全一致, 可作自检).
+#
+# 注入位置: 卷积层输出之后、后续非线性之前 (即加到预激活值上, 与上式一致).
+#           仅作用于隐藏层; 输入层与最终分类层不加位置编码.
+# 注意: 位置编码固定不可学习, 且不作为参数/buffer 注册,
+#       因此不进 state_dict, 不增加任何通信字节数.
+
+# --- 位置编码函数 ---
+# 当前仅支持正弦编码 (与论文及参考实现一致)
+pe_way: "sin"                     # "sin" (预留扩展: 未来可加 learnable/linear 等)
+
+# --- 周期 T ---
+# 控制位置编码沿通道维度的振荡频率. e_j = A·sin(2π·T·j/J)
+# T 越大, 相邻通道的数值差异越大, 位置区分度越强; T → 0 时退化为普通神经元.
+# 参考实现扫描范围: 0.5, 1.0, 2.0, 4.0, 8.0, 32.0
+pe_t: 1.0
+
+# --- 位置编码操作类型 ---
+# "add": PAN+  h = ReLU(conv(x) + A·sin(...))      论文 Eq.4
+# "mul": PAN◦  h = ReLU(conv(x) ⊙ (1 + A·sin(...))) 论文 Eq.5
+# 论文结论: 二者均为有效开关; 乘性 PAN 的 shuffle 误差还与激活值本身相关.
+pe_op: "add"
+
+# --- 幅度 A ---
+# 位置编码强度, PAN 的关键超参.
+# A = 0 时完全退化为普通神经元.
+# 参考实现扫描: 0.0, 0.01, 0.05, 0.1, 0.15, 0.25, 0.5
+# 论文 VGG11/Cifar10 典型取值: 0.05 (PAN+) / 0.05~0.15 (PAN◦)
+pe_alpha: 0.15
+
+# --- 参与位置编码的通道比例 ---
+# 仅前 int(pe_ratio × C) 个通道被注入位置编码, 其余通道保持原值
+# (add: 补 0; mul: 补 1), 用于消融实验. 1.0 = 全部通道
+pe_ratio: 1.0
+
+# --- 模型自动切换 ---
+# 开启 PAN 时, 若 system.model 存在对应的 PAN 变体 (见 src/pan/config.py::PAN_MODEL_MAP),
+# 则自动替换 (如 AlexCifarNet -> AlexCifarNetPAN), 无需在实验组配置中手改模型名.
+auto_switch_model: true
+
+# --- 日志 ---
+log:
+  verbose: true                   # 是否输出 PAN 超参与掩码统计到日志

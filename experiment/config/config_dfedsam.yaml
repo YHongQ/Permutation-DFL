@@ -1,0 +1,46 @@
+# ======================================================================
+# DFedSAM (Decentralized Federated Sharpness Aware Minimization) 配置
+# ======================================================================
+# 本文件由程序默认加载, 主配置 config_default.yaml 中 algorithm="dfedsam"
+# 时启用, 细节参数全部在此文件中定义.
+# 实验结束时本配置会随结果一起输出.
+#
+# SAM 核心机制:
+#   1. 上升步 (Ascent): w' = w + ρ * ∇L(w) / ||∇L(w)||
+#   2. 下降步 (Descent): 在 w' 处计算梯度, 用该梯度更新原始权重 w
+# 目的: 寻找损失曲面上更平坦的最小值, 提高模型泛化能力
+#
+# 参考论文参数:
+#   - SAM (Neyshabur et al., ICLR 2021): rho=0.05 (CIFAR), rho=0.1~0.2 (ImageNet)
+#   - ASAM (Kim et al., ICML 2022): rho=0.05~0.5, eta=0.01
+#   - DFedSAM: 基于 SAM/ASAM 的去中心化联邦学习
+
+# --- SAM/ASAM 扰动半径 ---
+# ρ 控制探索邻域的大小, 典型值: 0.05 ~ 0.5
+# 论文值:
+#   - CIFAR-10/100: 0.05
+#   - ImageNet: 0.1 ~ 0.2
+# 较大 ρ: 探索范围更大, 但可能偏离当前解
+# 较小 ρ: 更保守的局部探索
+rho: 0.05
+
+# --- ASAM 自适应参数 ---
+# ASAM (Adaptive SAM) 引入参数相关的缩放: 对权重乘以 |w| + η
+# eta = 0 时退化为标准 SAM
+# eta > 0 时启用自适应缩放 (ASAM)
+eta: 0.0                          # 论文值: 0.0 (SAM) 或 0.01 (ASAM)
+
+# --- 是否启用自适应 SAM ---
+# true: 使用 ASAM (Adaptive SAM), eta > 0
+# false: 使用标准 SAM, eta = 0
+use_asam: false
+
+# --- 学习率调度 ---
+# SAM 通常需要较小的学习率, 因为两步梯度计算已经增加了探索
+# 可选: "constant" 或 "inverse"
+lr_schedule: "constant"            # "constant" 或 "inverse"
+lr_beta: 0.5                      # 逆时间递减指数 (仅 inverse 模式)
+
+# --- 日志 ---
+log:
+  verbose: true                    # 是否输出每轮 SAM 梯度范数等详情

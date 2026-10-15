@@ -57,10 +57,9 @@ class NeighborInfo:
     def load_model(self) -> nn.Module:
         """从磁盘加载模型到 CPU (调用方负责 .to(device)).
 
-        磁盘不可用 (内存回退模式) 时直接返回内存中的模型对象.
+        信箱为纯落盘缓存: 模型仅在磁盘上存取, 不存在内存持有形式
+        (与原始建模一致, 避免破坏异步信箱的磁盘语义).
         """
-        if self.model is not None and (not self.model_path or not os.path.exists(self.model_path)):
-            return self.model
         if not self.model_path or not os.path.exists(self.model_path):
             raise FileNotFoundError(f"模型缓存文件不存在: {self.model_path}")
         model = torch.load(self.model_path, map_location='cpu', weights_only=False)
@@ -72,17 +71,14 @@ class NeighborInfo:
         """删除磁盘上的模型文件, 释放磁盘空间.
 
         DFL_MAILBOX_KEEP_FILES=1 时保留文件 (运行环境存在删除保护时使用).
-        内存回退模式下同时释放内存中的模型对象.
         """
         if MAILBOX_KEEP_FILES:
-            self.model = None
             return
         if self.model_path and os.path.exists(self.model_path):
             try:
                 os.remove(self.model_path)
             except OSError:
                 pass  # 权限不足时忽略, 由 clear_all 兜底
-        self.model = None
 
 
 class Mailbox:
@@ -96,7 +92,7 @@ class Mailbox:
 
     并发安全:
       - 每个 Mailbox 实例使用唯一的 uuid 子目录, 多实例不冲突
-      - 权限检查: __init__ 时验证目录可写, 不可写则回退到 CPU 内存模式
+      - 权限检查: __init__ 时验证目录可写 (纯落盘缓存, 无内存回退形式)
     """
 
     def __init__(self, cache_root: str):
@@ -163,11 +159,10 @@ class Mailbox:
                 info.model = info.model.cpu()
                 torch.save(info.model, filepath)
                 info.model_path = filepath
-                info.model = None  # 已落盘, 释放 CPU 内存
             except (OSError, IOError):
-                # 落盘失败: 保留内存中的模型 (内存回退), model_path 为空
                 info.model_path = ""
-        # 磁盘不可用时保留内存模型 (info.model 不为 None, load_model 回退读取)
+        # 无论是否保存成功, 释放 model 对象 (CPU 内存) — 信箱为纯落盘缓存
+        info.model = None
         self._storage.setdefault(info.sender_id, []).append(info)
 
     def _make_path(self, sender_id: int, recv_time: float) -> str:

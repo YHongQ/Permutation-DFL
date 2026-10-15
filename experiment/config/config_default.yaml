@@ -14,6 +14,7 @@ system:
   i_seed: 414                      # 全局随机种子
   num_round: 8000                    # 每客户端最少要完成的通信轮数 (快设备会跑更多轮, 直至最慢设备达到此值)
   deadline_hours: 20               # 仿真截止时限 (真实运行小时数), 超过则强制停止并保存结果; 0=不限
+  sim_time_limit: 0                # 仿真时间上限 (虚拟秒), 事件时间超过则停止并保存结果; 0=不限 (由 num_round 主导)
   res_root: "results"               # 结果保存根目录
   connected_matrix_density: 0.2     # 拓扑连接密度 (0-1, 仅 random/spectral_gap)
   record_train_finish_interval: 7    # 每 N 次 TRAIN_FINISH 触发一次指标采集 (1=每次都采集)

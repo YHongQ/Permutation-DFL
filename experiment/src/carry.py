@@ -70,6 +70,8 @@ class AsyncDFLSimulator:
         self.num_round = sys_cfg.get("num_round", 100)
         # 截止期限 (真实程序运行时间, 秒): 超过则强制停止; 0=不限
         self.deadline_seconds = float(sys_cfg.get("deadline_hours", 0)) * 3600
+        # 仿真时间上限 (虚拟秒): 事件时间超过则停止; 0=不限 (由 num_round 主导)
+        self.sim_time_limit = float(sys_cfg.get("sim_time_limit", 0) or 0)
         self.record_train_finish_interval = int(sys_cfg.get("record_train_finish_interval", 1))
         self.test_mode = exp_cfg.get("test_mode", False)
         device_str = sys_cfg.get("device", "cpu")
@@ -528,6 +530,7 @@ class AsyncDFLSimulator:
         终止语义: 所有客户端都至少完成 num_round 轮才停止.
         快设备完成 num_round 后继续训练 (不空闲等待), 直至最慢设备也达到 num_round.
         截止期限: 真实程序运行时间超过 deadline_hours 时强制停止.
+        仿真时间闸门: 事件时间超过 system.sim_time_limit (虚拟秒) 时停止 (0=不限).
         """
         max_events = self.num_round * self.n * 40
         progress_log_interval = max(1, self.num_round // 20)
@@ -549,6 +552,17 @@ class AsyncDFLSimulator:
                         extra={"tag": "总流程"},
                     )
                     break
+
+            # 仿真时间闸门: 事件时间超过 sim_time_limit 则停止 (0=不限)
+            if self.sim_time_limit > 0 and self.event_queue[0].time > self.sim_time_limit:
+                self.carry_logger.info(
+                    f"[SIM_TIME_LIMIT] 仿真时间 {self.event_queue[0].time:.2f}s 超过上限 "
+                    f"{self.sim_time_limit:.2f}s, 停止 | 已完成事件 {self.event_count} | "
+                    f"客户端轮次范围 [{min(c.get_communication_round() for c in self.clients)}, "
+                    f"{max(c.get_communication_round() for c in self.clients)}]",
+                    extra={"tag": "总流程"},
+                )
+                break
 
             event = heapq.heappop(self.event_queue)
             self.event_count += 1

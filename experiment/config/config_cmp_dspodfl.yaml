@@ -1,22 +1,22 @@
 # ======================================================================
-# 对比实验: DSpodFL (算法层优化后) — 与 config_cmp_dfedavg.yaml 严格同参数,
-# 仅 algorithm 不同; method.name="none" (不使用 subset/pan 对齐手段).
+# 对比实验: DSpodFL (与 config_cmp_dfedavg.yaml 严格同参数, 仅算法不同)
 # ======================================================================
-# DSpodFL 细节参数见 config/config_dspodfl.yaml:
-#   d_i: compute_aligned (按算力等级固定, d_i∈[0.6,1.0])
-#   b_ij: link_quality (按 GE 稳态成功率固定, ≈0.784/0.836/0.884)
-#   E_i(k)~U{1..5} 本地 epoch 粒度; 整 epoch 漂移梯度; 常学习率 α=0.01
+# 10 客户端 CIFAR10 + AlexCifarNet, Dirichlet(0.3) Non-IID, exp 拓扑,
+# seed=2026, 仿真时间 600s 截止 (sim_time_limit), 采集间隔 5.
+# DSpodFL 算法参数见 config/config_dspodfl.yaml
+# (compute_aligned d_i / link_quality b_ij / 0-5 local_epoch / 恒定 lr).
 # 运行: python run_experiment.py --config config/config_cmp_dspodfl.yaml
 
 system:
   num_client: 10
   num_local_class: -1
-  non_iid_alpha: 0.5
+  non_iid_alpha: 0.3
   dataset: "CIFAR10"
   model: "AlexCifarNet"
-  i_seed: 1114
-  num_round: 20
+  i_seed: 2026
+  num_round: 100
   deadline_hours: 0
+  sim_time_limit: 600
   res_root: "results"
   connected_matrix_density: 0.2
   record_train_finish_interval: 5

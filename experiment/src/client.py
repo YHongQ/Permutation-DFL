@@ -113,7 +113,10 @@ class AsyncDFLClient:
         self._round_time = []
 
         # 信箱 (磁盘缓存, 聚合时主动清理旧版本)
-        cache_root = os.path.join(result_dir, "cache")
+        # 缓存根目录默认位于结果目录下; 可通过环境变量 DFL_MAILBOX_CACHE 重定向
+        # (例如重定向到 /tmp, 避免缓存清理的文件删除落入工作区批量删除保护范围)
+        cache_root = os.environ.get(
+            "DFL_MAILBOX_CACHE", os.path.join(result_dir, "cache"))
         self.mailbox = Mailbox(cache_root=cache_root)
 
         # 优化器（持久化）

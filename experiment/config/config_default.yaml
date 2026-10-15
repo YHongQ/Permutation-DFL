@@ -107,7 +107,7 @@ method:
 #   "dspodfl": DSpodFL - 双偶发性去中心化联邦学习
 #   "dsgd":    DSGD - local_epoch=1 的 DFedAvg
 # 注意: dspodfl 和 dfedsam 可同时启用 (DFedSAM + 偶发性), 此时 algorithm 设为 "dspodfl" 即可
-# algorithm: "dfedavg"                # 默认使用标准 DFedAvg
+algorithm: "dfedavg"                # 默认使用标准 DFedAvg
 # algorithm: "dfedsam"
 # algorithm: "dsgd"
-algorithm: "dspodfl"
+# algorithm: "dspodfl"

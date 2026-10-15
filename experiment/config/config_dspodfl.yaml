@@ -45,9 +45,11 @@ client_activation_mode: "compute_aligned"   # "compute_aligned"/"uniform"/"heter
 activation_prob: 0.8                  # 统一激活概率 (uniform 模式)
 activation_prob_min: 0.5             # 最小激活概率 (heterogeneous 模式)
 activation_prob_max: 0.9             # 最大激活概率 (heterogeneous 模式)
-d_base: 0.6                          # compute_aligned 模式基准激活概率 (d_min)
-                                        # 越大 d_min 越大, 收敛越快 (论文 Sec 4.4);
-                                        # 0.6 -> d_i ∈ [0.6, 1.0], E[d]≈0.8
+d_base: 0.7                          # compute_aligned 模式基准激活概率 (d_min)
+                                        # 越大 d_min 越大, 收敛越快 (论文 Sec 4.4:
+                                        # d_min↑ ⇒ ρ(Φ)↓、最优性 gap↓);
+                                        # 0.7 -> d_i ∈ [0.7, 1.0], E[d]≈0.9,
+                                        # 弱设备仍保持明显偶发skip, 强设备近似全参与
 
 # --- 链路激活概率 b_ij ---
 # 链路 (i,j) 的激活概率 b_ij = P(v̂_ij(k) = 1)

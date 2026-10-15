@@ -136,7 +136,8 @@ class AsyncDFLClient:
         self._dspodfl_cfg: Optional[dict] = None
         self._neighbor_degrees: dict = {}  # {neighbor_id: degree}
         self._degree_i: int = 0  # 本地节点度数
-        self._sporadic_rng = np.random.default_rng()
+        self._sporadic_rng = np.random.default_rng(
+            init_seed if init_seed is not None else 42)  # 可复现的偶发性采样流
         self._v_i_k: int = 1  # 当前轮次客户端活跃度 v_i(k)
         self._v_ij_k: dict = {}  # 当前轮次链路活跃度 {neighbor_id: v̂_ij(k)}
         self._dspodfl_aggr: Optional[dict] = None  # 缓存的聚合结果 (state_dict)
@@ -665,14 +666,24 @@ class AsyncDFLClient:
     def dspodfl_avg(self):
         """DSpodFL  gossip 聚合: 使用 Metropolis-Hastings 权重计算邻居差异加权和.
 
-        聚合公式:
+        聚合公式 (论文 Eq.(2)):
           aggr_i(k) = Σ_{j∈N_i} r_ij · (θ_j(k) - θ_i(k)) · v̂_ij(k)
         其中 Metropolis-Hastings 权重:
           r_ij = 1 / (1 + max{|N_i|, |N_j|})
 
+        v̂_ij(k) 的门控位置 (目标三, 关键修正):
+          论文同步模型中 v̂_ij(k) 是"每条链路每次迭代一次"的判定, 同时决定
+          发送与接收. 异步仿真下两端 round 计数器不同, 旧实现让接收方再用
+          本轮重新采样的 v̂_ij 门控一次, 导致链路有效可用性变为 b_ij²
+          (旧 independent 模式仅 0.7²=0.49), 与 Def 4.6 (b_ij = E[v̂_ij])
+          不符, 共识收缩被显著拖慢.
+          修正: v̂_ij(k) 仅在发送方生效 (链路被使用 <=> 发送方在该链路广播),
+          信箱中到达的模型必然来自被使用的链路, 接收方直接聚合全部有效
+          邻居模型 — 有效链路可用性回到 b_ij 本身.
+
         Returns:
             (valid_neighbors, aggr_state)
-            - aggr_state: 聚合结果 state_dict (参数差值和), 无活跃邻居时为 None
+            - aggr_state: 聚合结果 state_dict (参数差值和), 无有效邻居时为 None
         """
         self.logger.info(
             f"开始 DSpodFL 聚合 | 本轮开始时间={self._start_time:.4f} | "
@@ -689,8 +700,7 @@ class AsyncDFLClient:
         for nb in valid_neighbors:
             self.logger.info(
                 f"  选用邻居 Client{nb.sender_id:05d} | recv_time={nb.recv_time:.4f} | "
-                f"comm_round={nb.comm_round} | data_num={nb.data_num} | "
-                f"v̂_ij(k)={self._v_ij_k.get(nb.sender_id, 1)}",
+                f"comm_round={nb.comm_round} | data_num={nb.data_num}",
                 extra={"tag": "DSpodFL"},
             )
 
@@ -706,15 +716,11 @@ class AsyncDFLClient:
                 nb_model_cpu.to(self._device)
                 neighbor_models_on_device.append(nb_model_cpu)
 
-            # 计算 DSpodFL 聚合: aggr = Σ r_ij · (θ_j - θ_i) · v̂_ij(k)
+            # 计算 DSpodFL 聚合: aggr = Σ r_ij · (θ_j - θ_i)
+            # (v̂_ij(k) 已在发送方门控: 信箱仅收录被使用链路上到达的模型)
             aggr_state = {}
             active_count = 0
             for i, nb in enumerate(valid_neighbors):
-                # 检查链路是否激活
-                v_ij = self._v_ij_k.get(nb.sender_id, 1)
-                if v_ij == 0:
-                    continue
-
                 # Metropolis-Hastings 权重: r_ij = 1 / (1 + max(|N_i|, |N_j|))
                 degree_j = self._neighbor_degrees.get(nb.sender_id, self._degree_i)
                 r_ij = 1.0 / (1 + max(self._degree_i, degree_j))
@@ -740,12 +746,12 @@ class AsyncDFLClient:
             del local_state
 
             if active_count == 0:
-                self.logger.info("无活跃链路, 聚合项为零", extra={"tag": "DSpodFL"})
+                self.logger.info("无有效邻居模型, 聚合项为零", extra={"tag": "DSpodFL"})
                 self._dspodfl_aggr = None
             else:
                 self._dspodfl_aggr = aggr_state
                 self.logger.info(
-                    f"DSpodFL 聚合完成 | 活跃邻居={active_count}/{len(valid_neighbors)}",
+                    f"DSpodFL 聚合完成 | 聚合邻居={active_count}/{len(valid_neighbors)}",
                     extra={"tag": "DSpodFL"},
                 )
 
@@ -771,11 +777,18 @@ class AsyncDFLClient:
     def dspodfl_update(self, gradient_state: dict = None):
         """应用 DSpodFL 更新方程: θ_i(k+1) = θ_i(k) + aggr_i - g_i(k)·v_i(k)
 
-        参考论文实现 (Agent.py run_step2):
-          param.data += self.aggregation[param_idx] - self.gradient[param_idx]
-
-        注意: 梯度 g_i(k) = θ_before - θ_after 已包含学习率影响 (SGD步长),
-        因此更新方程中不再额外乘以学习率.
+        本地 epoch 粒度下的耦合方式 (目标二/目标三, 关键修正):
+          本框架的 train() 已就地对 self._model 施加本地训练 (E_i(k) 个 epoch 的
+          整段漂移 step), 即 Eq.(2) 中的 -α(k)·g_i(k)·v_i(k) 项已经体现在
+          训练后的模型里 (g_i(k) = θ_before - θ_after = -step).
+          官方参考实现 (Agent.py) 的等价语义: 梯度在临时副本 w2 上计算,
+          模型本身不被原地训练, 再执行 param += aggregation - gradient,
+          最终 θ_new = θ_k + aggr + step.
+          若在此处对"已训练模型"再减一次 g_i(k), 本地步长会被二次施加
+          (旧实现等效 ×1.2, 整 epoch 漂移口径下为 ×2), 与 Eq.(2) 不符.
+          因此本方法对已训练模型仅再施加聚合项:
+              θ_i(k+1) = θ_trained + aggr_i = θ_i(k) + step + aggr_i
+          gradient_state 仅用于日志/数值安全检查, 不参与参数更新.
 
         Args:
             gradient_state: 本地梯度 state_dict (若 v_i(k)=0 则为 None 或零)
@@ -795,18 +808,12 @@ class AsyncDFLClient:
         self._model.to(self._device)
         local_state = self._model.state_dict()
 
-        # 应用聚合项: θ_i(k) += aggr_i
+        # 应用聚合项: θ_trained += aggr_i
+        # (本地 epoch 漂移已由 train() 就地施加, 此处不重复施加梯度项, 见 docstring)
         if self._dspodfl_aggr is not None:
             for key in local_state.keys():
                 aggr_val = self._dspodfl_aggr[key].to(self._device)
                 local_state[key] = local_state[key].float().to(self._device) + aggr_val
-
-        # 应用本地梯度: θ_i(k+1) -= g_i(k)·v_i(k)
-        # 注意: 梯度已包含学习率, 不再额外乘以 lr
-        if self._v_i_k == 1 and gradient_state is not None:
-            for key in local_state.keys():
-                grad_val = gradient_state[key].to(self._device)
-                local_state[key] = local_state[key] - grad_val
 
         # NaN检测: 检查更新后的参数是否包含NaN
         for key, val in local_state.items():
@@ -830,7 +837,7 @@ class AsyncDFLClient:
         self.logger.info(
             f"DSpodFL 更新完成 | v_i(k)={self._v_i_k} | E_i(k)={self._local_epochs_k} | "
             f"aggr={'有' if self._dspodfl_aggr is not None else '无'} | "
-            f"grad={'有' if self._v_i_k == 1 and gradient_state is not None else '无'} | "
+            f"drift={'已由train()就地施加' if self._v_i_k == 1 and gradient_state is not None else '无'} | "
             f"grad_norm={self._last_grad_norm:.4f}",
             extra={"tag": "DSpodFL更新"},
         )
@@ -978,6 +985,13 @@ class AsyncDFLClient:
                         extra={"tag": "ρ变化"},
                     )
         self._model.to(self._device)
+        if self._dspodfl_enabled:
+            # DSpodFL: 每轮重建 optimizer, 避免动量跨轮残留.
+            # 理由: 模型每轮被聚合项"拽动" (θ(k+1)=θ_trained+aggr), 上一轮末尾
+            # 的动量速度已不对应新模型点, 继续沿用会拖累收敛 (表现为振荡/过冲).
+            # DFedAvg 在每次聚合后同样重建 optimizer; 官方 DSpodFL 参考实现
+            # (Agent.py) 完全不使用动量. 本地 epoch 内的动量保持生效.
+            self._optimizer = None
         if self._optimizer is None:
             self._optimizer = torch.optim.SGD(
                 self._model.parameters(), lr=self._lr, momentum=self._momentum)

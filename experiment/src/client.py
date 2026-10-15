@@ -988,13 +988,6 @@ class AsyncDFLClient:
                         extra={"tag": "ρ变化"},
                     )
         self._model.to(self._device)
-        if self._dspodfl_enabled:
-            # DSpodFL: 每轮重建 optimizer, 避免动量跨轮残留.
-            # 理由: 模型每轮被聚合项"拽动" (θ(k+1)=θ_trained+aggr), 上一轮末尾
-            # 的动量速度已不对应新模型点, 继续沿用会拖累收敛 (表现为振荡/过冲).
-            # DFedAvg 在每次聚合后同样重建 optimizer; 官方 DSpodFL 参考实现
-            # (Agent.py) 完全不使用动量. 本地 epoch 内的动量保持生效.
-            self._optimizer = None
         if self._optimizer is None:
             self._optimizer = torch.optim.SGD(
                 self._model.parameters(), lr=self._lr, momentum=self._momentum)

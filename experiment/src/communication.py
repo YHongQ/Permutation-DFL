@@ -55,7 +55,12 @@ class NeighborInfo:
         # model 是可选的 (发送端有, 接收端从磁盘加载)
 
     def load_model(self) -> nn.Module:
-        """从磁盘加载模型到 CPU (调用方负责 .to(device))."""
+        """从磁盘加载模型到 CPU (调用方负责 .to(device)).
+
+        磁盘不可用 (内存回退模式) 时直接返回内存中的模型对象.
+        """
+        if self.model is not None and (not self.model_path or not os.path.exists(self.model_path)):
+            return self.model
         if not self.model_path or not os.path.exists(self.model_path):
             raise FileNotFoundError(f"模型缓存文件不存在: {self.model_path}")
         model = torch.load(self.model_path, map_location='cpu', weights_only=False)
@@ -67,14 +72,17 @@ class NeighborInfo:
         """删除磁盘上的模型文件, 释放磁盘空间.
 
         DFL_MAILBOX_KEEP_FILES=1 时保留文件 (运行环境存在删除保护时使用).
+        内存回退模式下同时释放内存中的模型对象.
         """
         if MAILBOX_KEEP_FILES:
+            self.model = None
             return
         if self.model_path and os.path.exists(self.model_path):
             try:
                 os.remove(self.model_path)
             except OSError:
                 pass  # 权限不足时忽略, 由 clear_all 兜底
+        self.model = None
 
 
 class Mailbox:
@@ -109,7 +117,12 @@ class Mailbox:
             test_file = os.path.join(self._cache_dir, ".write_test")
             with open(test_file, 'w') as f:
                 f.write('ok')
-            os.remove(test_file)
+            try:
+                os.remove(test_file)
+            except OSError:
+                # 删除被拦截 (如运行环境存在文件删除保护) 不影响可写判定,
+                # 遗留的测试文件由 clear_all/外部清理处理
+                pass
             self._disk_ok = True
         except (OSError, PermissionError, IOError) as e:
             # 磁盘不可写, 回退到 CPU 内存模式
@@ -150,10 +163,11 @@ class Mailbox:
                 info.model = info.model.cpu()
                 torch.save(info.model, filepath)
                 info.model_path = filepath
+                info.model = None  # 已落盘, 释放 CPU 内存
             except (OSError, IOError):
+                # 落盘失败: 保留内存中的模型 (内存回退), model_path 为空
                 info.model_path = ""
-        # 无论是否保存成功, 释放 model 对象 (CPU 内存)
-        info.model = None
+        # 磁盘不可用时保留内存模型 (info.model 不为 None, load_model 回退读取)
         self._storage.setdefault(info.sender_id, []).append(info)
 
     def _make_path(self, sender_id: int, recv_time: float) -> str:

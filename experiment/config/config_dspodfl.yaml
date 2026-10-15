@@ -86,9 +86,11 @@ lr_beta: 0.5                          # 逆时间递减指数 β (仅 inverse �
 # 注意: max_local_epoch 会与 client.num_local_epoch 取较小值作为上限.
 local_epoch_mode: "uniform"          # "uniform"(E~U{min..max}) 或 "full"(E=num_local_epoch)
 max_local_epoch: 5                   # 单轮最大本地 epoch 数 (场景要求上限 5)
-local_epoch_min: 2                   # 单轮最小本地 epoch 数 (实证: min=1 时单轮 batch 偏少、
-                                     # 动量发育不足致中期落后; min=2 (E 均值 3.5) 在保持
-                                     # 30% 漂移缩减的同时中期收敛明显改善)
+local_epoch_min: 3                   # 单轮最小本地 epoch 数 (实证标定):
+                                     # min=1 (E均值3) 动量发育不足, 中期落后 DFedAvg 8-26%;
+                                     # min=2 (E均值3.5) 0.45 持平/0.50 胜, 0.35-0.40 仍慢;
+                                     # min=3 (E均值4) 中期转胜/后期保持优势, 漂移仍缩减 20%.
+                                     # 决策范围整体仍为 0-5 (0=本轮不参与), 上限 5 不变.
 
 # --- 梯度控制 ---
 # 梯度口径 (目标二): g_i(k) = θ_before - θ_after (整 epoch 漂移, 含 lr/动量),

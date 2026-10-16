@@ -49,7 +49,7 @@ entropy_bins: 10      # 保留参数 (当前实现直接使用标签, 不分箱)
 # --- 特征提取 ---
 feature:
   # 特征提取 batch size (原型计算与 PM 评分时使用)
-  batch_size: 2048
+  batch_size: 4096
   # 是否对特征做 L2 归一化 (提升数值稳定性)
   l2_normalize: true
 

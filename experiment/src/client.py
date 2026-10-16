@@ -134,6 +134,12 @@ class AsyncDFLClient:
         # 子集训练时实际使用的样本索引 (全量训练时为 None)
         self._current_train_indices: Optional[List[int]] = None
 
+        # 子集动态配比日程轮次: 只计"真实本地训练轮".
+        # DSpodFL 跳过轮 (v_i(k)=0) 也会递增通信轮次但不训练, 若子集日程
+        # 沿用通信轮次, 跳过轮会无谓消耗动态配比阶段 T; 详见
+        # _subset_schedule_round().
+        self._local_train_rounds: int = 0
+
         # DSpodFL (可选, 由 carry 注入; None=未启用)
         self._dspodfl_enabled = False
         self._dspodfl_cfg: Optional[dict] = None
@@ -684,6 +690,11 @@ class AsyncDFLClient:
           信箱中到达的模型必然来自被使用的链路, 接收方直接聚合全部有效
           邻居模型 — 有效链路可用性回到 b_ij 本身.
 
+        子集协同 (subset + DSpodFL):
+          除模型差值和外, 还缓存各有效邻居附带的语义原型
+          (_cached_neighbor_protos), 供本轮子集构造的 PM 筛选做跨客户端
+          共识原型聚合 — 与 dfed_avg 的行为保持一致.
+
         Returns:
             (valid_neighbors, aggr_state)
             - aggr_state: 聚合结果 state_dict (参数差值和), 无有效邻居时为 None
@@ -755,6 +766,27 @@ class AsyncDFLClient:
                 self._dspodfl_aggr = aggr_state
                 self.logger.info(
                     f"DSpodFL 聚合完成 | 聚合邻居={active_count}/{len(valid_neighbors)}",
+                    extra={"tag": "DSpodFL"},
+                )
+
+            # 子集构造: 缓存邻居原型供本轮子集构造使用 (与 dfed_avg 同款).
+            # 修复前 _cached_neighbor_protos 只在 dfed_avg 中填充, DSpodFL 下
+            # 恒为空列表, 导致 construct_subset 收到空邻居原型、
+            # aggregate_consensus_prototypes 退化为纯本地原型, PM 筛选的
+            # "跨客户端共识"分量失效; 同时 TRAIN_FINISH 计算并随广播附带的
+            # 原型也无人消费 (浪费带宽与计算). 缓存后两者同时解决.
+            if self._subset_constructor is not None:
+                neighbor_protos = []
+                data_sizes_for_proto = [self._trainsetSize]
+                for nb in valid_neighbors:
+                    if nb.prototypes is not None:
+                        neighbor_protos.append(nb.prototypes)
+                        data_sizes_for_proto.append(nb.data_num)
+                self._cached_neighbor_protos = neighbor_protos
+                self._cached_data_sizes = data_sizes_for_proto
+                self.logger.info(
+                    f"DSpodFL 邻居原型已缓存 | 有效原型={len(neighbor_protos)}/"
+                    f"{len(valid_neighbors)} (供本轮子集 PM 筛选的共识聚合使用)",
                     extra={"tag": "DSpodFL"},
                 )
 
@@ -845,15 +877,30 @@ class AsyncDFLClient:
             extra={"tag": "DSpodFL更新"},
         )
 
-    def compute_local_prototype(self) -> Optional[torch.Tensor]:
+    def _subset_schedule_round(self) -> int:
+        """子集动态配比日程所使用的轮次索引.
+
+        DFedAvg 等算法每轮都训练, 日程轮次 = 通信轮次 (原语义, 行为不变).
+        DSpodFL 启用时, v_i(k)=0 的跳过轮也会递增通信轮次但不训练; 若沿用
+        通信轮次, 跳过轮会无谓消耗子集动态配比阶段 T, 使动态配比提前结束、
+        更早进入全量训练. 因此 DSpodFL 下日程按"真实本地训练轮"推进
+        (每完成一次本地训练 _local_train_rounds +1, 见 train()).
+        """
+        if self._dspodfl_enabled:
+            return self._local_train_rounds
+        return self._communication_round
+
+    def compute_local_prototype(self, round_idx: int = None) -> Optional[torch.Tensor]:
         """计算本地语义原型 (用于通信前附带传输).
 
         在本地训练完成后、通信前调用.
         t>=T (全量训练阶段) 停止计算 (返回 None).
+        round_idx 缺省取子集日程轮次 (见 _subset_schedule_round).
         """
         if self._subset_constructor is None:
             return None
-        if self._subset_constructor.is_full_train(self._communication_round):
+        t = self._subset_schedule_round() if round_idx is None else round_idx
+        if self._subset_constructor.is_full_train(t):
             return None
         if self._trainset is None or self._trainsetSize == 0:
             return None
@@ -868,18 +915,19 @@ class AsyncDFLClient:
         )
         return proto
 
-    def get_real_trainset_size(self) -> int:
+    def get_real_trainset_size(self, round_idx: int = None) -> int:
         """获取本轮实际训练样本数 (真实筛选, 用于时间估算).
 
         t=0 或 t>=T 返回原始训练集大小.
+        round_idx 缺省取子集日程轮次 (见 _subset_schedule_round).
         """
         if self._subset_constructor is None:
             return self._trainsetSize
-        if self._subset_constructor.is_full_train(self._communication_round):
+        t = self._subset_schedule_round() if round_idx is None else round_idx
+        if self._subset_constructor.is_full_train(t):
             return self._trainsetSize
         # 动态配比阶段: D(t) = N·ρ(t)
-        ratios = self._subset_constructor.compute_ratios(
-            self._communication_round, self._trainsetSize)
+        ratios = self._subset_constructor.compute_ratios(t, self._trainsetSize)
         return max(1, ratios["D"])
 
     def simulate_train_time(self) -> float:
@@ -961,6 +1009,9 @@ class AsyncDFLClient:
             extra={"tag": "本地训练"},
         )
 
+        # 子集动态配比日程轮次: DSpodFL 下按真实训练轮推进 (跳过轮不消耗日程)
+        t_subset = self._subset_schedule_round()
+
         # DSpodFL: 保存训练前模型状态 (用于计算整 epoch 漂移梯度)
         if self._dspodfl_enabled:
             self._pre_train_state = {
@@ -970,7 +1021,7 @@ class AsyncDFLClient:
 
         # ===== 子集构造: rho 变化日志 (训练前) =====
         if self._subset_constructor is not None:
-            t = self._communication_round
+            t = t_subset
             rho_0 = self._subset_constructor._adaptive_rho_0
             if rho_0 is not None and self._trainset is not None:
                 ratios = self._subset_constructor.compute_ratios(t, self._trainsetSize)
@@ -1010,22 +1061,23 @@ class AsyncDFLClient:
                 )
 
         # ===== 子集构造 (若启用且在动态配比阶段 1<=t<T) =====
+        # t 取子集日程轮次 (DSpodFL 下为真实训练轮索引, 非通信轮次)
         use_subset = (self._subset_constructor is not None
-                      and not self._subset_constructor.is_full_train(self._communication_round)
-                      and self._communication_round > 0
+                      and not self._subset_constructor.is_full_train(t_subset)
+                      and t_subset > 0
                       and self._trainset is not None)
         subset_dataset = None
         if use_subset:
             neighbor_protos = self._cached_neighbor_protos
             data_sizes = self._cached_data_sizes if self._cached_data_sizes else [self._trainsetSize]
-            local_proto = self.compute_local_prototype()
+            local_proto = self.compute_local_prototype(t_subset)
             try:
                 selected_idx, stats = \
                     self._subset_constructor.construct_subset(
                         model=self._model, trainset=self._trainset,
                         local_proto=local_proto,
                         neighbor_protos=neighbor_protos, data_sizes=data_sizes,
-                        current_round=self._communication_round)
+                        current_round=t_subset)
                 if selected_idx.numel() > 0:
                     from src.subset_constructor.dataset import SubsetDataset, collate_subset
                     selected_indices = selected_idx.tolist()
@@ -1090,6 +1142,11 @@ class AsyncDFLClient:
 
         avg = float(np.mean(epoch_losses)) if epoch_losses else 0.0
         self._round_loss.append(avg)
+
+        # 子集动态配比日程: 本轮完成了一次真实本地训练, 日程轮次 +1.
+        # (v_i(k)=0 的跳过轮已在函数前部早退, 不会到达此处; 非 DSpodFL
+        #  算法每轮都训练, 该计数器不被使用, 日程仍取通信轮次.)
+        self._local_train_rounds += 1
 
         # DFedSAM: 学习率调度 (逆时间递减)
         if self._sam_enabled and self._sam_cfg:

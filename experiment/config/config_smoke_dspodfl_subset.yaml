@@ -1,11 +1,15 @@
 # ======================================================================
-# 对比实验: DSpodFL (与 config_cmp_dfedavg.yaml 严格同参数, 仅算法不同)
+# 冒烟验证: DSpodFL + subset (两项退化修复的功能验证)
 # ======================================================================
-# 10 客户端 CIFAR10 + AlexCifarNet, Dirichlet(0.3) Non-IID, exp 拓扑,
-# seed=2026, 仿真时间 600s 截止 (sim_time_limit), 采集间隔 5.
-# DSpodFL 算法参数见 config/config_dspodfl.yaml
-# (compute_aligned d_i / link_quality b_ij / 0-5 local_epoch / 恒定 lr).
-# 运行: python run_experiment.py --config config/config_cmp_dspodfl.yaml
+# 验证点:
+#   1) 邻居原型缓存: 日志出现 "DSpodFL 邻居原型已缓存 | 有效原型=N/M" (N>0),
+#      即 dspodfl_avg 现在与 dfed_avg 一样向子集构造提供邻居原型;
+#   2) 子集日程按真实训练轮推进: 客户端日志中 "动态配比 | t=X/100" 的 t
+#      在跳过轮 (v_i(k)=0) 不递增, 即 t 落后于通信轮次 K;
+#   3) 无 Traceback / NaN, 训练时间估算同时反映子集样本数与 E_i(k).
+# 与用户正在运行的 dspodfl_subset 实验同参数 (alpha=0.3, seed=414),
+# 仅缩短规模 (num_round=8, sim_time_limit=200s, 采集间隔 2).
+# 运行: python run_experiment.py --config config/config_smoke_dspodfl_subset.yaml
 
 system:
   num_client: 10
@@ -13,13 +17,13 @@ system:
   non_iid_alpha: 0.3
   dataset: "CIFAR10"
   model: "AlexCifarNet"
-  i_seed: 2026
-  num_round: 100
+  i_seed: 414
+  num_round: 8
   deadline_hours: 0
-  sim_time_limit: 600
+  sim_time_limit: 200
   res_root: "results"
   connected_matrix_density: 0.2
-  record_train_finish_interval: 5
+  record_train_finish_interval: 2
   device: "cuda:1"
   data_dir: "/mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/Code11/data"
   topology_type: "exp"
@@ -50,6 +54,6 @@ subset_construct:
 pan:
   enabled: false
 method:
-  name: "none"
+  name: "subset"
 
 algorithm: "dspodfl"

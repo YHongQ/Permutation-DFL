@@ -5,12 +5,33 @@
 # 所有参数均可被实验组配置文件覆盖 (深合并)
 
 # --- 系统参数 ---
+# ======================================================================
+# 数据集与模型切换说明 (仅改下面两个字段, 无需新增配置项)
+# ======================================================================
+# system.dataset 与 system.model 必须配套 (按输入规格):
+#
+#   数据集            规格              类别数   标准规模(train/test)  配套模型
+#   CIFAR10           32×32×3           10       50000/10000           AlexCifarNet / CNN / ResNet* / VGG*
+#   CIFAR100          32×32×3           100      50000/10000           AlexCifarNet / ResNet* / VGG*
+#   SVHN              32×32×3           10       73257/26032           AlexCifarNet / CNN / ResNet* / VGG*
+#   EMNIST            28×28×1           26       124800/20800          LeNet   (letters split, 标签已重映射 0-25)
+#   FashionMNIST      28×28×1           10       60000/10000           LeNet
+#   QMNIST            28×28×1           10       60000/10000           LeNet   (test 取 test10k 子集)
+#   MNIST             28×28×1           10       60000/10000           LeNet   (数据未就绪, 暂不可跑)
+#
+#   可用模型: AlexCifarNet(默认, 10/100类) / AlexCifarNetPAN(仅 AlexCifarNet)
+#             LeNet(28×28) / CNN(32×32) / ResNet18|34|50|101|152 / VGG11|11_bn|13|13_bn|16|16_bn|19|19_bn
+#   不配套时会给出明确报错 (如 LeNet 配 32×32 数据集).
+#   数据就绪状态: CIFAR10/CIFAR100/EMNIST/FashionMNIST/QMNIST/SVHN 均已就位于
+#   system.data_dir (CIFAR100 首次运行自动解包 tar.gz, QMNIST 自动从 zip 准备).
+#   注: CIFAR10 保留 RandomCrop+Flip 训练增强 (与历史实验一致); 其余数据集
+#       为 ToTensor+标准化 (无增强). CelebA/IMAGENET 暂不支持 (数据未就绪).
 system:
   num_client: 10                    # 客户端数量
   num_local_class: -1               # 每客户端本地类别数, -1=全部类别
-  non_iid_alpha: 0.3                # Dirichlet Non-IID 浓度参数; 越小越不均匀
-  dataset: "CIFAR10"                # 数据集名称
-  model: "AlexCifarNet"             # 模型名称
+  non_iid_alpha: 0.4                # Dirichlet Non-IID 浓度参数; 越小越不均匀 (按数据集类别数划分)
+  dataset: "CIFAR10"                # 数据集名称 (见上方配套表)
+  model: "AlexCifarNet"             # 模型名称 (见上方配套表)
   i_seed: 414                      # 全局随机种子
   num_round: 8000                    # 每客户端最少要完成的通信轮数 (快设备会跑更多轮, 直至最慢设备达到此值)
   deadline_hours: 20               # 仿真截止时限 (真实运行小时数), 超过则强制停止并保存结果; 0=不限
@@ -111,5 +132,5 @@ method:
 # 注意: dspodfl 和 dfedsam 可同时启用 (DFedSAM + 偶发性), 此时 algorithm 设为 "dspodfl" 即可
 # algorithm: "dfedavg"                # 默认使用标准 DFedAvg
 # algorithm: "dfedsam"
-# algorithm: "dsgd"
-algorithm: "dspodfl"
+algorithm: "dsgd"
+# algorithm: "dspodfl"

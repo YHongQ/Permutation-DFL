@@ -6,10 +6,19 @@ import time
 
 
 def assign_dataset(dataset_name: str):
-    """返回 (num_class, image_dim, image_channel)."""
+    """返回 (num_class, image_dim, image_channel).
+
+    数据集-模型配套 (输入规格):
+        28×28×1 (10类):  FashionMNIST, QMNIST, MNIST   -> LeNet
+        28×28×1 (26类):  EMNIST (letters, 标签已重映射)  -> LeNet
+        32×32×3 (10类):  CIFAR10, SVHN                  -> AlexCifarNet/CNN/ResNet/VGG
+        32×32×3 (100类): CIFAR100                       -> AlexCifarNet(100)/ResNet/VGG
+    """
     table = {
         "MNIST": (10, 28, 1),
         "FashionMNIST": (10, 28, 1),
+        "EMNIST": (26, 28, 1),          # letters split, 标签 1-26 已重映射为 0-25
+        "QMNIST": (10, 28, 1),
         "CIFAR10": (10, 32, 3),
         "CIFAR100": (100, 32, 3),
         "SVHN": (10, 32, 3),

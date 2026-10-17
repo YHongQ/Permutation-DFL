@@ -20,7 +20,7 @@ import torch
 from src.client import AsyncDFLClient
 from src.communication import NeighborInfo
 from src.config_loader import resolve_method
-from src.data_loader import load_cifar10, dirichlet_partition, visualize_distribution, save_distribution_excel
+from src.data_loader import load_data, load_cifar10, dirichlet_partition, visualize_distribution, save_distribution_excel
 from src.link_quality import LinkQualityModel, GE_TRANSITION_PROB, DROP_PROB
 from src.logger import setup_carry_logger, setup_record_logger, setup_client_logger
 from src.models import init_model
@@ -88,14 +88,18 @@ class AsyncDFLSimulator:
             experiment_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             data_dir = os.path.join(experiment_dir, data_dir)
         alpha = sys_cfg.get("non_iid_alpha", 0.5)
+        # 数据集元信息 (类别数/边长/通道): 驱动数据加载、划分与模型初始化
+        dataset_name = sys_cfg.get("dataset", "CIFAR10")
+        model_name = sys_cfg.get("model", "AlexCifarNet")
+        num_class, image_dim, image_channel = assign_dataset(dataset_name)
         if not self.test_mode:
-            trainset, testset = load_cifar10(data_dir, download=False)
+            trainset, testset = load_data(dataset_name, data_dir, download=False)
             self.partition, self.class_distribution = dirichlet_partition(
-                trainset, self.n, alpha, seed=self.seed)
+                trainset, self.n, alpha, seed=self.seed, num_classes=num_class)
             self.testset = testset
             fig_dir = os.path.join(result_dir, "figures")
             visualize_distribution(self.class_distribution, fig_dir, alpha,
-                                    dataset_name=sys_cfg.get("dataset", "CIFAR10"))
+                                    dataset_name=dataset_name)
             dist_excel_path = os.path.join(result_dir, "CarryLog",
                                            f"Clients_class_distribution_Dirichlet_{alpha}.xlsx")
             os.makedirs(os.path.dirname(dist_excel_path), exist_ok=True)
@@ -106,7 +110,7 @@ class AsyncDFLSimulator:
             # test_mode 下若开启壁垒评估或对齐, 仍需加载测试集
             analysis_cfg = config.get("analysis", {})
             if analysis_cfg.get("barrier", False) or analysis_cfg.get("align", False):
-                _, testset = load_cifar10(data_dir, download=False)
+                _, testset = load_data(dataset_name, data_dir, download=False)
                 self.testset = testset
             else:
                 self.testset = None
@@ -127,8 +131,8 @@ class AsyncDFLSimulator:
 
         # 链路质量 (传入模型大小用于计算传输延迟)
         lq_cfg = config.get("link_quality", {})
-        num_class, image_dim, image_channel = assign_dataset(sys_cfg.get("dataset", "CIFAR10"))
-        tmp_model = init_model(sys_cfg.get("model", "AlexCifarNet"), num_class, image_channel)
+        tmp_model = init_model(model_name, num_class, image_channel,
+                               image_dim=image_dim)
         self._model_size_full = get_model_size_bytes(tmp_model)
         model_size_for_link = self._model_size_full
         # 分配客户端链路等级 (Low/Medium/High), 按 client_level_ratio 比例

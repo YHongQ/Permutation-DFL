@@ -1,19 +1,36 @@
 # src/data_loader.py
-"""数据加载与 Dirichlet Non-IID 划分（迁移自 Energy_DFL）.
+"""数据加载与 Dirichlet Non-IID 划分（迁移自 Energy_DFL + past_code 多数据集扩展）.
 
-新增功能（对齐 Energy_DFL DataPreprocess.py）:
+新增功能（对齐 past_code/utils.py::load_data）:
+  - load_data 统一分发器: CIFAR10 / CIFAR100 / EMNIST / FashionMNIST /
+    QMNIST / SVHN / MNIST(数据就绪后可用)
+  - 数据自动准备: CIFAR100 解包 tar.gz、QMNIST 从 zip 解压 gunzip、
+    EMNIST letters 标签 1-26 重映射为 0-25、SVHN 跳过 MD5 校验
   - dirichlet_partition 返回类别分布矩阵 ClientClassDistribution
   - visualize_distribution: 绘制热图 + 堆积柱状图
   - save_distribution_excel: 保存类别分布到 Excel
+
+数据集-模型配套关系 (输入规格):
+  - CIFAR10 (32×32×3, 10类)   -> AlexCifarNet / CNN / ResNet / VGG
+  - CIFAR100 (32×32×3, 100类) -> AlexCifarNet(num_classes=100) / ResNet / VGG
+  - EMNIST (28×28×1, 26类)    -> LeNet
+  - FashionMNIST (28×28×1, 10类) -> LeNet
+  - QMNIST (28×28×1, 10类)    -> LeNet   (train 60000 / test10k 10000)
+  - SVHN (32×32×3, 10类)      -> AlexCifarNet / CNN / ResNet / VGG
+  - MNIST (28×28×1, 10类)     -> LeNet (数据未就绪时不验证)
 """
 
+import gzip
 import os
+import shutil
+import zipfile
 import numpy as np
 import torch
 import torchvision
 import torchvision.transforms as transforms
+from PIL import Image
 from torch.utils.data import Subset
-from typing import Tuple, Dict, List
+from typing import Tuple, Dict, List, Optional
 
 
 class _CIFAR10NoIntegrityCheck(torchvision.datasets.CIFAR10):
@@ -58,11 +75,255 @@ def load_cifar10(data_dir: str, download: bool = True) -> Tuple[torchvision.data
     return trainset, testset
 
 
+# ----------------------------------------------------------------------
+# 多数据集支持 (迁移自 past_code/utils.py::load_data, 修正与扩展)
+# ----------------------------------------------------------------------
+
+class _CIFAR100NoIntegrityCheck(torchvision.datasets.CIFAR100):
+    """CIFAR100 子类, 跳过完整性检查 (兼容预置/合成数据)."""
+
+    def _check_integrity(self):
+        return True
+
+
+class _SVHNNoIntegrityCheck(torchvision.datasets.SVHN):
+    """SVHN 子类, 跳过 MD5 完整性检查 (兼容预置 mat 文件)."""
+
+    def _check_integrity(self):
+        return True
+
+
+def _prepare_cifar100(data_dir: str) -> None:
+    """CIFAR100 自动准备: 若 cifar-100-python/ 缺失则从 tar.gz 解包 (幂等)."""
+    extracted = os.path.join(data_dir, "cifar-100-python")
+    if os.path.isdir(extracted):
+        return
+    tar_path = os.path.join(data_dir, "cifar-100-python.tar.gz")
+    if not os.path.exists(tar_path):
+        raise FileNotFoundError(
+            f"CIFAR100 数据未就绪: {data_dir} 下既无 cifar-100-python/ 解包目录, "
+            f"也无 cifar-100-python.tar.gz; 请先放置官方数据")
+    from torchvision.datasets.utils import extract_archive
+    print(f"[data] 首次运行自动解包 CIFAR100: {tar_path}")
+    extract_archive(tar_path, data_dir)
+
+
+_QMNIST_RAW_FILES = [
+    "qmnist-train-images-idx3-ubyte",
+    "qmnist-train-labels-idx2-int",
+    "qmnist-test-images-idx3-ubyte",
+    "qmnist-test-labels-idx2-int",
+]
+
+
+def _prepare_qmnist(data_dir: str) -> str:
+    """QMNIST 自动准备: 从 data/qmnist-main.zip 解出 4 个 IDX.gz 到
+    QMNIST/raw/ 并 gunzip 为无后缀文件 (幂等). 返回 QMNIST root 目录."""
+    qroot = os.path.join(data_dir, "QMNIST")
+    raw_dir = os.path.join(qroot, "raw")
+    if all(os.path.exists(os.path.join(raw_dir, f)) for f in _QMNIST_RAW_FILES):
+        return qroot
+    zip_path = os.path.join(data_dir, "qmnist-main.zip")
+    if not os.path.exists(zip_path):
+        raise FileNotFoundError(
+            f"QMNIST 数据未就绪: {data_dir}/qmnist-main.zip 不存在; "
+            f"请先放置官方 QMNIST 数据包")
+    os.makedirs(raw_dir, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as zf:
+        for name in _QMNIST_RAW_FILES:
+            gz_path = os.path.join(raw_dir, name + ".gz")
+            out_path = os.path.join(raw_dir, name)
+            if not os.path.exists(out_path):
+                if not os.path.exists(gz_path):
+                    print(f"[data] QMNIST 准备: 解出 {name}.gz")
+                    with zf.open(f"qmnist-main/{name}.gz") as src, \
+                            open(gz_path, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                with gzip.open(gz_path, "rb") as src, open(out_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+    return qroot
+
+
+def _load_emnist(data_dir: str, transform_train, transform_test):
+    """EMNIST (letters split, 26 类).
+
+    torchvision 的 letters split 标签为 1..26 (classes[0]='N/A'),
+    直接用于 Dirichlet 划分会导致 class 0 为空、label 26 样本丢失,
+    因此加载后统一 -1 重映射到 0..25.
+
+    注: torchvision 的 raw_folder = root/EMNIST/raw (类名自动拼接),
+    故 root 传数据根目录 data_dir, 对应 data/EMNIST/raw/.
+    """
+    trainset = torchvision.datasets.EMNIST(
+        root=data_dir, split="letters", train=True, download=False,
+        transform=transform_train)
+    testset = torchvision.datasets.EMNIST(
+        root=data_dir, split="letters", train=False, download=False,
+        transform=transform_test)
+    trainset.targets = trainset.targets - 1
+    testset.targets = testset.targets - 1
+    return trainset, testset
+
+
+class QMNIST(torchvision.datasets.QMNIST):
+    """QMNIST 适配: 加载后将 targets 取为第 0 列 (类别号 0-9) 的 1D 张量.
+
+    torchvision 原生 QMNIST 的 targets 为 (N,8) 全信息矩阵 (类别在列 0),
+    compat=True 时仅在 __getitem__ 内取 target[0]; 这会导致
+    dirichlet_partition 的 (targets == class) 匹配到错误列.
+    本类在加载后把 targets 压缩为 1D 类别标签, 并相应改写 __getitem__.
+    类名保持 "QMNIST": torchvision 的 raw_folder = root/<类名>/raw,
+    改名会导致数据目录解析错误.
+    """
+
+    def _check_exists(self):
+        return True  # 文件已由 _prepare_qmnist 准备, download=False
+
+    def __getitem__(self, index):
+        img, target = self.data[index], int(self.targets[index])
+        img = Image.fromarray(img.numpy(), mode="L")
+        if self.transform is not None:
+            img = self.transform(img)
+        if self.target_transform is not None:
+            target = self.target_transform(target)
+        return img, target
+
+
+def _load_qmnist(data_dir: str, transform_train, transform_test):
+    """QMNIST: train=60000 (what='train'), test=10000 (what='test10k',
+    与 MNIST 测试集对应的 10k 标准子集); compat 类别号 0-9.
+
+    注: torchvision 的 raw_folder = root/QMNIST/raw (类名自动拼接),
+    故 root 传数据根目录 data_dir, 对应 data/QMNIST/raw/.
+    注: QMNIST train 文件实为 60000 (MNIST 兼容训练集), 非 55000.
+    """
+    _prepare_qmnist(data_dir)
+    trainset = QMNIST(
+        root=data_dir, what="train", compat=True, train=True, download=False,
+        transform=transform_train)
+    testset = QMNIST(
+        root=data_dir, what="test10k", compat=True, train=False, download=False,
+        transform=transform_test)
+    # 取第 0 列 (类别号) 作为 1D 标签, 兼容 Dirichlet 划分与统一标签检查
+    trainset.targets = trainset.targets[:, 0].clone()
+    testset.targets = testset.targets[:, 0].clone()
+    return trainset, testset
+
+
+# 各数据集的标准化参数 (标准统计量; 参考 past_code 并修正其 SVHN 单通道问题)
+_NORM_STATS = {
+    "MNIST": ((0.1307,), (0.3081,)),
+    "FashionMNIST": ((0.2860,), (0.3530,)),
+    "EMNIST": ((0.1307,), (0.3081,)),      # letters 近似采用 MNIST 统计
+    "QMNIST": ((0.1307,), (0.3081,)),
+    "CIFAR100": ((0.5071, 0.4865, 0.4409), (0.2673, 0.2565, 0.2761)),
+    "SVHN": ((0.4377, 0.4438, 0.4728), (0.1980, 0.2010, 0.1970)),
+}
+
+
+def _basic_transforms(name: str):
+    """past_code 式 ToTensor + Normalize (无数据增强)."""
+    mean, std = _NORM_STATS[name]
+    transform = transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize(mean=mean, std=std),
+    ])
+    return transform, transform
+
+
+def load_data(dataset_name: str, data_dir: str, download: bool = False):
+    """统一数据加载入口: 按数据集名返回 (trainset, testset).
+
+    各数据集 targets 均转为 float Tensor (兼容 dirichlet_partition).
+    CIFAR10 保留既有增强 transform (与历史实验一致, 见 load_cifar10).
+
+    Args:
+        dataset_name: CIFAR10 / CIFAR100 / EMNIST / FashionMNIST /
+                      QMNIST / SVHN / MNIST
+        data_dir: 数据根目录 (config 的 system.data_dir)
+        download: 是否允许 torchvision 下载 (默认 False, 离线环境)
+    """
+    name = dataset_name
+    if name == "CIFAR10":
+        return load_cifar10(data_dir, download=download)
+
+    if name == "CIFAR100":
+        _prepare_cifar100(data_dir)
+        tf_train, tf_test = _basic_transforms(name)
+        trainset = _CIFAR100NoIntegrityCheck(
+            root=data_dir, train=True, download=False, transform=tf_train)
+        testset = _CIFAR100NoIntegrityCheck(
+            root=data_dir, train=False, download=False, transform=tf_test)
+        trainset.targets = torch.Tensor(trainset.targets)
+        testset.targets = torch.Tensor(testset.targets)
+        return trainset, testset
+
+    if name == "EMNIST":
+        tf_train, tf_test = _basic_transforms(name)
+        trainset, testset = _load_emnist(data_dir, tf_train, tf_test)
+        trainset.targets = torch.Tensor(trainset.targets.tolist())
+        testset.targets = torch.Tensor(testset.targets.tolist())
+        return trainset, testset
+
+    if name == "FashionMNIST":
+        tf_train, tf_test = _basic_transforms(name)
+        trainset = torchvision.datasets.FashionMNIST(
+            root=data_dir, train=True, download=download, transform=tf_train)
+        testset = torchvision.datasets.FashionMNIST(
+            root=data_dir, train=False, download=download, transform=tf_test)
+        trainset.targets = torch.Tensor(trainset.targets)
+        testset.targets = torch.Tensor(testset.targets)
+        return trainset, testset
+
+    if name == "QMNIST":
+        tf_train, tf_test = _basic_transforms(name)
+        trainset, testset = _load_qmnist(data_dir, tf_train, tf_test)
+        # QMNIST (compat=True) 的 targets 保持 torchvision 原生 (N,1) LongTensor:
+        # 其 __getitem__ 依赖 target[0] 取类别号; dirichlet_partition 经
+        # nonzero+squeeze 亦可正确处理 (N,1) 形态.
+        return trainset, testset
+
+    if name == "SVHN":
+        tf_train, tf_test = _basic_transforms(name)
+        trainset = _SVHNNoIntegrityCheck(
+            root=data_dir, split="train", download=False, transform=tf_train)
+        testset = _SVHNNoIntegrityCheck(
+            root=data_dir, split="test", download=False, transform=tf_test)
+        # SVHN 使用 labels 属性; torchvision 内部已将标签 10 重映射为 0
+        trainset.targets = torch.Tensor(np.asarray(trainset.labels).reshape(-1))
+        testset.targets = torch.Tensor(np.asarray(testset.labels).reshape(-1))
+        return trainset, testset
+
+    if name == "MNIST":
+        tf_train, tf_test = _basic_transforms(name)
+        trainset = torchvision.datasets.MNIST(
+            root=data_dir, train=True, download=download, transform=tf_train)
+        testset = torchvision.datasets.MNIST(
+            root=data_dir, train=False, download=download, transform=tf_test)
+        trainset.targets = torch.Tensor(trainset.targets)
+        testset.targets = torch.Tensor(testset.targets)
+        return trainset, testset
+
+    raise ValueError(
+        f"Unsupported dataset: {dataset_name} (支持: CIFAR10/CIFAR100/EMNIST/"
+        f"FashionMNIST/QMNIST/SVHN/MNIST)")
+
+
 def dirichlet_partition(trainset, num_clients: int, alpha: float,
                         seed: int = 414,
-                        min_samples_per_client: int = 0
+                        min_samples_per_client: int = 0,
+                        num_classes: int = 10
                         ) -> Tuple[Dict[str, Subset], np.ndarray]:
     """Dirichlet Non-IID 划分.
+
+    Args:
+        trainset: 训练集 (需有 .targets, 标签 0..num_classes-1)
+        num_clients: 客户端数量
+        alpha: Dirichlet 浓度参数 (越小越 Non-IID)
+        seed: 随机种子
+        min_samples_per_client: 每客户端最少样本数 (不足时全局随机补足)
+        num_classes: 数据集类别数 (默认 10; 由调用方按 assign_dataset 传入,
+                      EMNIST=26 / CIFAR100=100 等, 决定 class_distribution 维度)
 
     返回:
         (client_data: {client_name: Subset}, class_distribution: np.ndarray[num_clients, num_classes])
@@ -72,7 +333,6 @@ def dirichlet_partition(trainset, num_clients: int, alpha: float,
     np.random.seed(seed)
     from scipy.stats import dirichlet
 
-    num_classes = 10  # CIFAR10
     client_data_indices: List[List[int]] = [[] for _ in range(num_clients)]
     # 类别分布矩阵 (与 Energy_DFL 一致)
     class_distribution = np.zeros((num_clients, num_classes), dtype=int)

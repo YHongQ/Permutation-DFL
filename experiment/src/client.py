@@ -60,16 +60,17 @@ class AsyncDFLClient:
             np.random.seed(init_seed)
             random.seed(init_seed)
             self._model = init_model(model_name, num_class, image_channel,
-                                     pan_cfg=self._pan_cfg)
+                                     image_dim=image_dim, pan_cfg=self._pan_cfg)
             torch.manual_seed(prev_torch)
             np.random.set_state(prev_np)
             random.setstate(prev_rand)
         else:
             self._model = init_model(model_name, num_class, image_channel,
-                                     pan_cfg=self._pan_cfg)
+                                     image_dim=image_dim, pan_cfg=self._pan_cfg)
 
         self._num_class = num_class
         self._image_channel = image_channel
+        self._image_dim = image_dim
         self._batch_size = batch_size
         self._num_local_epoch = num_local_epoch
         self._lr = lr
@@ -444,7 +445,8 @@ class AsyncDFLClient:
             state = self._model.state_dict()
             self._model_name = target_name
             self._model = init_model(
-                target_name, self._num_class, self._image_channel, pan_cfg=self._pan_cfg)
+                target_name, self._num_class, self._image_channel,
+                image_dim=self._image_dim, pan_cfg=self._pan_cfg)
             self._model.load_state_dict(state)
 
         self.logger.info(
@@ -1338,7 +1340,8 @@ class AsyncDFLClient:
 
             # 应用到新模型
             agg_model = init_model(self._model_name, self._num_class,
-                                   self._image_channel, pan_cfg=self._pan_cfg)
+                                   self._image_channel, image_dim=self._image_dim,
+                                   pan_cfg=self._pan_cfg)
             agg_model.to(self._device)
             agg_model.load_state_dict(agg_state)
 

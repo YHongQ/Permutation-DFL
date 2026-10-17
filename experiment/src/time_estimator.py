@@ -99,6 +99,9 @@ TRANSPORT_CAPACITY_FACTOR = {
 # F_forward ≈ 2 × params × (输入像素数 / params) (近似)
 # F_total = F_forward + F_backward ≈ 3 × F_forward (反向约为前向 2 倍)
 # 以下数值可通过 hook 实测获得 (见 measure_model_flops)
+# 注: ResNet/VGG 为 torchvision 标准架构在 32×32 输入下的实测值
+#     (标准 ResNet 的 conv1 stride=2 + maxpool 会早期下采样, FLOPs 低于
+#      CIFAR 适配版); LeNet/AlexCifarNet 为 28/32 输入实测口径.
 MODEL_FLOPS = {
     # AlexCifarNet: 1.76M params, CIFAR10 (3×32×32), 前向≈5.9e7, 反向≈1.18e8, 总≈1.77e8
     "AlexCifarNet": 1.77e8,
@@ -106,11 +109,26 @@ MODEL_FLOPS = {
     # 额外开销约 64×32×32 + 64×16×16 ≈ 8e4 FLOPs, 相对 1.77e8 可忽略.
     # 为保证 PAN 与基线的仿真训练时长严格可比, 此处与 AlexCifarNet 取同一数值.
     "AlexCifarNetPAN": 1.77e8,
-    # LeNet (MNIST): 小模型, 前向+反向≈2.3e6
+    # LeNet (MNIST/FashionMNIST/EMNIST/QMNIST, 28×28): 实测 fwd+bwd ≈ 2.5e6
     "LeNet": 2.3e6,
-    # ResNet18 (CIFAR10): ~1.1e9 FLOPs
+    # CNN (past_code, 32×32): 实测 fwd+bwd ≈ 9.1e8
+    "CNN": 9.1e8,
+    # torchvision ResNet 系列 (32×32 实测 fwd+bwd)
+    "ResNet18": 2.2e8,
+    "ResNet34": 4.5e8,
+    "ResNet50": 5.0e8,
+    "ResNet101": 9.6e8,
+    "ResNet152": 1.4e9,
     "ResNet": 1.1e9,
-    # VGG (CIFAR10): ~3.0e8 FLOPs
+    # torchvision VGG 系列 (32×32 实测 fwd+bwd)
+    "VGG11": 1.6e9,
+    "VGG11_bn": 1.6e9,
+    "VGG13": 2.2e9,
+    "VGG13_bn": 2.2e9,
+    "VGG16": 2.6e9,
+    "VGG16_bn": 2.6e9,
+    "VGG19": 3.3e9,
+    "VGG19_bn": 3.3e9,
     "VGG": 3.0e8,
 }
 

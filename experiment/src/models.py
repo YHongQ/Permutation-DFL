@@ -1,22 +1,36 @@
 # src/models.py
-"""模型定义模块（迁移自 Energy_DFL）.
+"""模型定义模块（迁移自 Energy_DFL + past_code 多数据集模型扩展）.
 
 模型清单:
-  - AlexCifarNet   : 基线网络
+  - AlexCifarNet   : 基线网络 (CIFAR 32×32×3, num_classes 参数化, 默认 10)
   - AlexCifarNetPAN: 带位置感知神经元的位置编码版本 (CVPR 2022, FedPAN)
+  - LeNet          : 28×28 灰度数据集 (MNIST/FashionMNIST/EMNIST/QMNIST)
+  - CNN            : 32×32 通用 CNN (CIFAR/SVHN)
+  - ResNet18/34/50 : torchvision ResNet (weights=None, 离线可用)
+  - VGG11/VGG11_bn : torchvision VGG (weights=None, 离线可用)
+
+所有模型均提供 forward_with_features (返回倒数第二层特征), 以兼容
+subset_constructor 的 PM 原型筛选路径.
 """
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+import torchvision.models as tv_models
 
 from src.pan import PANConfig, apply_pe, build_pe_masks, load_default_pan_config
 
 
 class AlexCifarNet(nn.Module):
-    """AlexNet for CIFAR-10, 1,756,426 parameters."""
+    """AlexNet for CIFAR-10, 1,756,426 parameters.
+
+    num_classes 参数化 (默认 10): 默认取值下结构与历史版本完全一致
+    (state_dict 键名/形状不变), 保证既有实验结果可复现; CIFAR100 等
+    多类别数据集通过 num_classes=100 使用.
+    """
     supported_dims = {32}
 
-    def __init__(self):
+    def __init__(self, num_classes: int = 10):
         super().__init__()
         self.features = nn.Sequential(
             nn.Conv2d(3, 64, kernel_size=5, stride=1, padding=2),
@@ -33,7 +47,7 @@ class AlexCifarNet(nn.Module):
             nn.ReLU(inplace=True),
             nn.Linear(384, 192),
             nn.ReLU(inplace=True),
-            nn.Linear(192, 10),
+            nn.Linear(192, num_classes),
         )
 
     def forward(self, x):
@@ -86,8 +100,8 @@ class AlexCifarNetPAN(AlexCifarNet):
 
     supported_dims = {32}
 
-    def __init__(self, pan_cfg=None):
-        super().__init__()
+    def __init__(self, pan_cfg=None, num_classes: int = 10):
+        super().__init__(num_classes=num_classes)
         cfg = _resolve_pan_cfg(pan_cfg)
 
         # 仅保存标量, 避免 whole-model pickle (信箱 torch.save) 依赖配置类
@@ -152,23 +166,227 @@ def _resolve_pan_cfg(pan_cfg) -> PANConfig:
     return PANConfig.from_dict(pan_cfg)
 
 
+# ----------------------------------------------------------------------
+# 多数据集模型 (迁移自 past_code/models.py, 参数化 + forward_with_features)
+# ----------------------------------------------------------------------
+
+class LeNet(nn.Module):
+    """LeNet for 28×28 灰度数据集 (MNIST/FashionMNIST/EMNIST/QMNIST), ~61K 参数.
+
+    注意: LeNet 的全连接层按 28×28 输入设计 (16×5×5=400), 不适用于
+    32×32 数据集 — init_model 会依据 supported_dims 给出友好报错.
+    """
+    supported_dims = {28}
+
+    def __init__(self, num_classes=10, in_channels=1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_channels, 6, 5, padding=2)
+        self.conv2 = nn.Conv2d(6, 16, 5)
+        self.fc1 = nn.Linear(16 * 5 * 5, 120)
+        self.fc2 = nn.Linear(120, 84)
+        self.fc3 = nn.Linear(84, num_classes)
+
+    def forward(self, x):
+        out = F.relu(self.conv1(x), inplace=True)   # 6×28×28
+        out = F.max_pool2d(out, 2)                  # 6×14×14
+        out = F.relu(self.conv2(out), inplace=True)  # 16×10×10
+        out = F.max_pool2d(out, 2)                  # 16×5×5
+        out = out.view(out.size(0), -1)
+        out = F.relu(self.fc1(out), inplace=True)
+        out = F.relu(self.fc2(out), inplace=True)
+        out = self.fc3(out)
+        return out
+
+    def forward_with_features(self, x):
+        """返回 (logits, features): features 为 fc3 的输入 (84 维)."""
+        out = F.relu(self.conv1(x), inplace=True)
+        out = F.max_pool2d(out, 2)
+        out = F.relu(self.conv2(out), inplace=True)
+        out = F.max_pool2d(out, 2)
+        out = out.view(out.size(0), -1)
+        out = F.relu(self.fc1(out), inplace=True)
+        feat = F.relu(self.fc2(out), inplace=True)
+        logits = self.fc3(feat)
+        return logits, feat
+
+
+class CNN(nn.Module):
+    """通用 CNN (32×32 输入, 迁移自 past_code/models.py)."""
+    supported_dims = {32}
+
+    def __init__(self, num_classes=10, in_channels=3):
+        super().__init__()
+        from collections import OrderedDict
+        self.fp_con1 = nn.Sequential(OrderedDict([
+            ('con0', nn.Conv2d(in_channels=in_channels, out_channels=32,
+                               kernel_size=3, padding=1)),
+            ('relu0', nn.ReLU(inplace=True)),
+        ]))
+        self.ternary_con2 = nn.Sequential(OrderedDict([
+            ('conv1', nn.Conv2d(32, 64, kernel_size=3, padding=1, bias=False)),
+            ('norm1', nn.BatchNorm2d(64)),
+            ('relu1', nn.ReLU(inplace=True)),
+            ('pool1', nn.MaxPool2d(kernel_size=2, stride=2)),
+            ('conv2', nn.Conv2d(64, 128, kernel_size=3, padding=1, bias=False)),
+            ('norm2', nn.BatchNorm2d(128)),
+            ('relu2', nn.ReLU(inplace=True)),
+            ('conv3', nn.Conv2d(128, 128, kernel_size=3, padding=1, bias=False)),
+            ('norm3', nn.BatchNorm2d(128)),
+            ('relu3', nn.ReLU(inplace=True)),
+            ('pool2', nn.MaxPool2d(kernel_size=2, stride=2)),
+            ('conv3', nn.Conv2d(128, 256, kernel_size=3, padding=1, bias=False)),
+            ('norm3', nn.BatchNorm2d(256)),
+            ('relu3', nn.ReLU(inplace=True)),
+            ('conv4', nn.Conv2d(256, 256, kernel_size=3, padding=1, bias=False)),
+            ('norm4', nn.BatchNorm2d(256)),
+            ('relu4', nn.ReLU(inplace=True)),
+            ('pool4', nn.MaxPool2d(kernel_size=2, stride=2)),
+        ]))
+        self.fp_fc = nn.Linear(4096, num_classes, bias=False)
+
+    def forward(self, x):
+        x = self.fp_con1(x)
+        x = self.ternary_con2(x)
+        x = x.view(x.size(0), -1)
+        x = self.fp_fc(x)
+        return F.log_softmax(x, dim=1)
+
+    def forward_with_features(self, x):
+        """返回 (logits, features): features 为 fp_fc 的输入 (4096 维)."""
+        x = self.fp_con1(x)
+        x = self.ternary_con2(x)
+        x = x.view(x.size(0), -1)
+        logits = self.fp_fc(x)
+        return logits, x
+
+
+_RESNET_FACTORY = {
+    "ResNet18": tv_models.resnet18,
+    "ResNet34": tv_models.resnet34,
+    "ResNet50": tv_models.resnet50,
+    "ResNet101": tv_models.resnet101,
+    "ResNet152": tv_models.resnet152,
+}
+
+
+class _ResNetWithFeatures(tv_models.ResNet):
+    """torchvision ResNet + forward_with_features (全局平均池化后的特征).
+
+    通过把工厂函数返回实例的 __class__ 切换为本类实现 (实例布局兼容),
+    避免依赖 torchvision 内部构造签名, 同时保持正常 deepcopy/pickle.
+    ResNet 经全局平均池化, 对输入边长不敏感 (≥7 即可), 故不设 supported_dims.
+    """
+
+    def forward_with_features(self, x):
+        x = self.conv1(x)
+        x = self.bn1(x)
+        x = self.relu(x)
+        x = self.maxpool(x)
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = self.layer4(x)
+        x = self.avgpool(x)
+        feat = torch.flatten(x, 1)
+        logits = self.fc(feat)
+        return logits, feat
+
+
+def generate_resnet(num_classes=10, in_channels=3, model_name="ResNet18"):
+    """构造 torchvision ResNet (weights=None, 不依赖预训练权重下载)."""
+    if model_name not in _RESNET_FACTORY:
+        raise ValueError(f"Unsupported ResNet variant: {model_name}")
+    model = _RESNET_FACTORY[model_name](weights=None)
+    model.__class__ = _ResNetWithFeatures
+    if in_channels != 3:
+        model.conv1 = nn.Conv2d(in_channels, 64, kernel_size=(7, 7),
+                                stride=(2, 2), padding=(3, 3), bias=False)
+    fc_features = model.fc.in_features
+    model.fc = nn.Linear(fc_features, num_classes)
+    return model
+
+
+_VGG_FACTORY = {
+    "VGG11": tv_models.vgg11,
+    "VGG11_bn": tv_models.vgg11_bn,
+    "VGG13": tv_models.vgg13,
+    "VGG13_bn": tv_models.vgg13_bn,
+    "VGG16": tv_models.vgg16,
+    "VGG16_bn": tv_models.vgg16_bn,
+    "VGG19": tv_models.vgg19,
+    "VGG19_bn": tv_models.vgg19_bn,
+}
+
+
+class _VGGWithFeatures(tv_models.VGG):
+    """torchvision VGG + forward_with_features (分类头输入特征).
+
+    VGG 的 avgpool 为 AdaptiveAvgPool2d((7,7)), 对输入边长不敏感
+    (≥7 即可), 故不设 supported_dims.
+    """
+
+    def forward_with_features(self, x):
+        x = self.features(x)
+        x = self.avgpool(x)
+        feat = torch.flatten(x, 1)
+        logits = self.classifier(feat)
+        return logits, feat
+
+
+def generate_vgg(num_classes=10, in_channels=3, model_name="VGG11"):
+    """构造 torchvision VGG (weights=None, 不依赖预训练权重下载)."""
+    if model_name not in _VGG_FACTORY:
+        raise ValueError(f"Unsupported VGG variant: {model_name}")
+    model = _VGG_FACTORY[model_name](weights=None)
+    model.__class__ = _VGGWithFeatures
+    if in_channels != 3:
+        first_conv = [nn.Conv2d(in_channels, 3, kernel_size=3, stride=1,
+                                padding=1, dilation=1, groups=1, bias=True)]
+        first_conv.extend(list(model.features))
+        model.features = nn.Sequential(*first_conv)
+    fc_features = model.classifier[6].in_features
+    model.classifier[6] = nn.Linear(fc_features, num_classes)
+    return model
+
+
 def init_model(model_name: str, num_class: int, image_channel: int,
-               pan_cfg=None) -> nn.Module:
+               image_dim: int = None, pan_cfg=None) -> nn.Module:
     """初始化模型（Xavier 初始化）.
 
     Args:
-        model_name: 模型名称, "AlexCifarNet" 或 "AlexCifarNetPAN"
+        model_name: 模型名称, 见模块 docstring 的模型清单
         num_class: 类别数
         image_channel: 输入通道数
+        image_dim: 输入边长 (28/32); 提供时按 supported_dims 做友好校验,
+                   None 时跳过校验 (向后兼容)
         pan_cfg: PAN 超参 (None=自动加载 config/config_pan.yaml 默认值;
                  也可传 dict 或 PANConfig, 用于实验组覆写)
     """
     if model_name == "AlexCifarNet":
-        model = AlexCifarNet()
+        model = AlexCifarNet(num_classes=num_class)
     elif model_name == "AlexCifarNetPAN":
-        model = AlexCifarNetPAN(pan_cfg=pan_cfg)
+        model = AlexCifarNetPAN(pan_cfg=pan_cfg, num_classes=num_class)
+    elif model_name == "LeNet":
+        model = LeNet(num_classes=num_class, in_channels=image_channel)
+    elif model_name == "CNN":
+        model = CNN(num_classes=num_class, in_channels=image_channel)
+    elif model_name in _RESNET_FACTORY:
+        model = generate_resnet(num_classes=num_class, in_channels=image_channel,
+                                model_name=model_name)
+    elif model_name in _VGG_FACTORY:
+        model = generate_vgg(num_classes=num_class, in_channels=image_channel,
+                             model_name=model_name)
     else:
         raise ValueError(f"Unsupported model: {model_name}")
+
+    # 模型-数据集维度友好校验 (如 LeNet 配 32×32 数据集时给出明确提示)
+    supported = getattr(model, "supported_dims", None)
+    if image_dim is not None and supported and image_dim not in supported:
+        raise ValueError(
+            f"模型 {model_name} 仅支持输入边长 {sorted(supported)}, "
+            f"但数据集图像边长为 {image_dim}; 请在 config 的 system.model "
+            f"中更换匹配的模型 (28×28→LeNet, 32×32→AlexCifarNet/CNN/ResNet/VGG)")
+
     for m in model.modules():
         if isinstance(m, (nn.Conv2d, nn.Linear)):
             nn.init.xavier_normal_(m.weight)

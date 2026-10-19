@@ -4,6 +4,22 @@
 用法:
     cd PlanE/experiment
     conda run --no-capture-output -n Py310 python run_experiment.py --config config/config_smoke_test.yaml
+
+命令行覆盖参数 (可选, 优先级高于配置文件; 未提供的参数仍从配置文件加载):
+    --num-client N                  客户端数量 (system.num_client)
+    --dataset NAME                  数据集 (system.dataset)
+    --model NAME                    模型 (system.model)
+    --i-seed N                      全局随机种子 (system.i_seed)
+    --non-iid-alpha F               Dirichlet Non-IID 浓度 (system.non_iid_alpha)
+    --record-train-finish-interval N 每 N 次 TRAIN_FINISH 采集一次指标
+    --method-name {none,pan,subset} 方法层 (method.name)
+    --algorithm NAME                聚合算法 (algorithm)
+
+示例:
+    python run_experiment.py --config config/config_default.yaml \
+        --num-client 20 --dataset CIFAR100 --model AlexCifarNet \
+        --i-seed 777 --non-iid-alpha 0.3 --record-train-finish-interval 5 \
+        --method-name pan --algorithm dfedavg
 """
 
 import os
@@ -13,15 +29,103 @@ import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from src.config_loader import load_config, resolve_method
+from src.config_loader import load_config, resolve_method, VALID_METHOD_NAMES
 from src.carry import AsyncDFLSimulator
 from src.utils import MakeOutDir
 
 
-def main():
+def _method_name_arg(value: str) -> str:
+    """argparse 类型校验: method-name 仅接受 none/pan/subset (大小写不敏感)."""
+    name = str(value).strip().lower()
+    if name not in VALID_METHOD_NAMES:
+        raise argparse.ArgumentTypeError(
+            f"method-name 必须是 {VALID_METHOD_NAMES} 之一, 实际: {value!r}\n"
+            f"  - none  : 不使用增强方法\n"
+            f"  - pan   : PAN 位置感知神经元\n"
+            f"  - subset: 子集构造"
+        )
+    return name
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """构建命令行参数解析器 (配置文件路径 + 可选覆盖参数)."""
     parser = argparse.ArgumentParser(description="PlanE: 异步 DFL 模拟实验")
     parser.add_argument("--config", type=str, default="config/config_default.yaml",
                         help="实验组配置路径")
+    # --- 命令行覆盖参数 (优先级最高, 均为可选) ---
+    # 同时接受连字符与下划线两种写法 (如 --num-client / --num_client)
+    parser.add_argument("--num-client", "--num_client", dest="num_client",
+                        type=int, default=None,
+                        help="客户端数量 (覆盖 system.num_client)")
+    parser.add_argument("--dataset", type=str, default=None,
+                        help="数据集名称 (覆盖 system.dataset)")
+    parser.add_argument("--model", type=str, default=None,
+                        help="模型名称 (覆盖 system.model)")
+    parser.add_argument("--i-seed", "--i_seed", dest="i_seed",
+                        type=int, default=None,
+                        help="全局随机种子 (覆盖 system.i_seed)")
+    parser.add_argument("--non-iid-alpha", "--non_iid_alpha", dest="non_iid_alpha",
+                        type=float, default=None,
+                        help="Dirichlet Non-IID 浓度参数 (覆盖 system.non_iid_alpha)")
+    parser.add_argument("--record-train-finish-interval",
+                        "--record_train_finish_interval",
+                        dest="record_train_finish_interval",
+                        type=int, default=None,
+                        help="每 N 次 TRAIN_FINISH 触发一次指标采集 "
+                             "(覆盖 system.record_train_finish_interval)")
+    parser.add_argument("--method-name", "--method_name", dest="method_name",
+                        type=_method_name_arg, default=None,
+                        help="方法层: none/pan/subset (覆盖 method.name)")
+    parser.add_argument("--algorithm", type=str, default=None,
+                        help="聚合算法: dfedavg/dfedsam/dspodfl/dsgd (覆盖 algorithm)")
+    return parser
+
+
+def apply_cli_overrides(config: dict, args: argparse.Namespace) -> list:
+    """将命令行参数覆盖到配置 dict (就地修改).
+
+    优先级: 命令行 > 实验组配置 > 默认配置.
+    仅覆盖命令行显式提供的参数 (None 表示未提供, 保持配置文件原值).
+
+    Args:
+        config: 合并后的配置 dict (会被就地修改)
+        args: 解析后的命令行参数
+
+    Returns:
+        被覆盖的参数名列表 (用于日志输出)
+    """
+    overridden = []
+    system = config.setdefault("system", {})
+
+    def _set(key, value):
+        if value is not None:
+            system[key] = value
+            overridden.append(f"system.{key}")
+
+    _set("num_client", args.num_client)
+    _set("dataset", args.dataset)
+    _set("model", args.model)
+    _set("i_seed", args.i_seed)
+    _set("non_iid_alpha", args.non_iid_alpha)
+    _set("record_train_finish_interval", args.record_train_finish_interval)
+
+    if args.method_name is not None:
+        method_node = config.get("method")
+        if not isinstance(method_node, dict):  # 兼容 method: "pan" 简写
+            method_node = {}
+        method_node["name"] = args.method_name
+        config["method"] = method_node
+        overridden.append("method.name")
+
+    if args.algorithm is not None:
+        config["algorithm"] = str(args.algorithm).strip().lower()
+        overridden.append("algorithm")
+
+    return overridden
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
 
     # experiment 目录 (本脚本所在目录)
@@ -34,6 +138,12 @@ def main():
     if override_path and not os.path.isabs(override_path):
         override_path = os.path.join(experiment_dir, override_path)
     config = load_config(default_path, override_path)
+
+    # 命令行参数覆盖 (优先级最高), 须在方法层解析与目录命名之前完成,
+    # 使结果目录名体现命令行最新配置 (如 --model/--method-name/--algorithm)
+    overridden = apply_cli_overrides(config, args)
+    if overridden:
+        print(f"[run] 命令行覆盖参数: {', '.join(overridden)}")
 
     # 方法层选择 (none/pan/subset): 互斥校验 + PAN 自动导入与模型绑定
     # 必须在创建结果目录之前完成, 使目录名体现实际使用的模型 (如 ..._AlexCifarNetPAN_)

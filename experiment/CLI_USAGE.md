@@ -10,25 +10,13 @@
 ```bash
 cd /mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/Code11/0928PlanE_FedPAN/0924_experiment/experiment
 
-export DFL_MAILBOX_KEEP_FILES=1
-export TMPDIR=/mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/tmp_dfl
-mkdir -p "$TMPDIR" logs
+conda activate Py310
 
-PY=/mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/miniconda3/envs/Py310/bin/python
-
-setsid nohup "$PY" run_experiment.py \
+nohup python run_experiment.py \
   --config config/config_default.yaml \
-  --num-client 10 \
-  --dataset CIFAR10 \
-  --model AlexCifarNet \
-  --i-seed 414 \
-  --non-iid-alpha 0.5 \
-  --record-train-finish-interval 6 \
   --method-name none \
   --algorithm dfedavg \
-  > logs/run_dfedavg_none.log 2>&1 < /dev/null &
-
-echo "launched, pid=$!"
+  > logs/run_dfedavg_none.log &
 ```
 
 说明：

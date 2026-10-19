@@ -161,6 +161,25 @@ class LinkQualityModel:
         """返回当前链路状态矩阵."""
         return self._states.copy()
 
+    def get_state(self) -> dict:
+        """序列化链路模型状态 (断点保存用).
+
+        保存: GE 随机流状态 (丢包/速率采样序列), 每条链路当前 Good/Bad 状态,
+        客户端等级 (静态, 冗余保存供校验).
+        """
+        return {
+            "rng_state": self.rng.bit_generator.state,
+            "states": self._states.copy(),
+            "client_levels": list(self.client_levels),
+        }
+
+    def load_state(self, state: dict):
+        """从 get_state() 字典恢复链路模型状态 (断点恢复用)."""
+        self.rng.bit_generator.state = state["rng_state"]
+        self._states = state["states"].copy()
+        if state.get("client_levels") is not None:
+            self.client_levels = list(state["client_levels"])
+
     def transmit(self, src: int, dst: int) -> Tuple[bool, float]:
         """模拟一次传输: GE 转移 + 速率采样 + 超时判定 + 丢包判定.
 

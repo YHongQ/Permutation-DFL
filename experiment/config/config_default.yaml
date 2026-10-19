@@ -103,6 +103,16 @@ client:
   #   "subset": 使用本轮实际训练的子集样本数 D(t) (需子集构造开启, 否则等价于 total)
   aggregation_weight: "subset"
 
+# --- 断点恢复 ---
+# 周期性保存训练状态快照到 <输出目录>/checkpoint/checkpoint.pt (覆盖旧快照, 控制磁盘占用);
+# 快照含模型/优化器/学习率调度状态、事件队列与仿真进度、拓扑与链路状态、每客户端状态等,
+# 完整清单见 experiment/CHECKPOINT.md.
+# 清理策略: 训练正常结束自动删除断点文件; 异常中断 (KeyboardInterrupt/进程被杀) 保留,
+# 可通过 --result-dir <输出目录> --resume 恢复续跑 (缓存式效果).
+checkpoint:
+  enabled: true                    # 是否启用断点保存
+  interval_seconds: 600            # 周期性保存的固定墙钟间隔 (秒); 0=关闭周期保存
+
 # --- 实验设置 ---
 experiment:
   test_mode: false                  # true: 跳过数据加载和实际训练, 仅验证异步逻辑

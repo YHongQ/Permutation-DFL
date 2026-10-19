@@ -54,6 +54,32 @@ class NeighborInfo:
             raise ValueError(f"Client {self.sender_id} data_num must be positive")
         # model 是可选的 (发送端有, 接收端从磁盘加载)
 
+    def get_state(self) -> dict:
+        """序列化元数据 (断点保存用; 模型本体在磁盘 .pt 文件中, 不随快照重写)."""
+        return {
+            "sender_id": self.sender_id,
+            "data_num": self.data_num,
+            "recv_time": self.recv_time,
+            "comm_round": self.comm_round,
+            "model_path": self.model_path,
+            "prototypes": (self.prototypes.cpu() if self.prototypes is not None else None),
+            "subset_num": self.subset_num,
+        }
+
+    @classmethod
+    def from_state(cls, state: dict) -> "NeighborInfo":
+        """从 get_state() 字典重建 (model 惰性从磁盘加载, model_path 须仍有效)."""
+        info = cls(
+            sender_id=int(state["sender_id"]),
+            data_num=int(state["data_num"]),
+            recv_time=float(state["recv_time"]),
+            comm_round=int(state["comm_round"]),
+            model_path=str(state.get("model_path", "")),
+            prototypes=state.get("prototypes"),
+            subset_num=state.get("subset_num"),
+        )
+        return info
+
     def load_model(self) -> nn.Module:
         """从磁盘加载模型到 CPU (调用方负责 .to(device)).
 
@@ -236,6 +262,69 @@ class Mailbox:
                 shutil.rmtree(self._cache_dir, ignore_errors=True)
             except OSError:
                 pass
+
+    def restore_cache_dir(self, cache_dir: str):
+        """恢复时绑定已保存的 uuid 缓存目录 (断点恢复用).
+
+        信箱磁盘缓存目录 (result_dir/cache/mailbox_{uuid}) 及其中的 .pt 文件
+        随结果目录保留, 恢复时直接复用原目录, 避免重写大文件.
+
+        Args:
+            cache_dir: 断点中保存的缓存目录绝对路径
+        """
+        self._cache_dir = cache_dir
+        self._disk_ok = False
+        try:
+            os.makedirs(self._cache_dir, exist_ok=True)
+            test_file = os.path.join(self._cache_dir, ".write_test")
+            with open(test_file, 'w') as f:
+                f.write('ok')
+            try:
+                os.remove(test_file)
+            except OSError:
+                pass
+            self._disk_ok = True
+        except (OSError, PermissionError, IOError):
+            self._disk_ok = False
+
+    def get_state(self) -> dict:
+        """序列化信箱状态 (断点保存用).
+
+        存储结构中的 NeighborInfo 仅序列化元数据; 模型本体在磁盘 .pt 文件中
+        (model_path 指向的缓存文件随结果目录保留), 不随快照重写.
+        """
+        return {
+            "cache_dir": self._cache_dir,
+            "disk_ok": self._disk_ok,
+            "storage": {
+                int(sid): [info.get_state() for info in buf]
+                for sid, buf in self._storage.items()
+            },
+            "received_rounds": [list(key) for key in self._received_rounds],
+        }
+
+    def load_state(self, state: dict):
+        """从 get_state() 字典恢复信箱 (断点恢复用).
+
+        Args:
+            state: get_state() 产生的字典 (含 cache_dir, 见 restore_cache_dir)
+        """
+        # __init__ 会自动创建一个新的 uuid 目录; 恢复时改绑快照中的原目录,
+        # 若新目录为空 (尚未写入任何模型) 则删除, 避免遗留空目录
+        auto_dir = self._cache_dir
+        self.restore_cache_dir(state["cache_dir"])
+        if auto_dir != self._cache_dir and os.path.isdir(auto_dir):
+            try:
+                if not os.listdir(auto_dir):
+                    os.rmdir(auto_dir)
+            except OSError:
+                pass
+        self._storage = {}
+        for sid, buf in state.get("storage", {}).items():
+            self._storage[int(sid)] = [NeighborInfo.from_state(s) for s in buf]
+        self._received_rounds = {
+            (int(s), int(r)) for s, r in state.get("received_rounds", [])
+        }
 
     def get_latest_model(self, sender_id: int) -> Optional[NeighborInfo]:
         """获取指定 sender 的最新模型 (recv_time 最大), 不删除其他模型.

@@ -280,6 +280,124 @@ class Recorder:
             self._best_avg_acc = mean_acc
             self._best_avg_acc_time = t0
 
+    def get_state(self) -> dict:
+        """序列化记录器内存态 (断点保存用).
+
+        Excel 文件本身已在结果目录追加落盘 (恢复后继续追加写),
+        此处仅保存内存缓存与计数器, 保证可视化曲线与采集节拍无缝衔接.
+        """
+        return {
+            "collect_count": self.collect_count,
+            "comm_stats": dict(self.comm_stats),
+            "interval_sent": self._interval_sent,
+            "interval_dropped": self._interval_dropped,
+            "interval_delivered": self._interval_delivered,
+            "timestamps": list(self._timestamps),
+            "avg_loss": list(self._avg_loss),
+            "avg_acc": list(self._avg_acc),
+            "client_loss": {k: list(v) for k, v in self._client_loss.items()},
+            "client_acc": {k: list(v) for k, v in self._client_acc.items()},
+            "best_avg_acc": self._best_avg_acc,
+            "best_avg_acc_time": self._best_avg_acc_time,
+        }
+
+    def load_state(self, state: dict):
+        """从 get_state() 字典恢复记录器内存态 (断点恢复用).
+
+        快照按固定间隔保存, 最后一次采集到快照之间可能又有采集写入 Excel;
+        因此恢复时以磁盘 Excel 为准重建内存缓存 (采集计数/曲线/最优准确率),
+        保证恢复后与断点前的记录严格无缝衔接 (见 _rebuild_memory_from_excel).
+        """
+        self.collect_count = int(state.get("collect_count", 0))
+        self._interval_sent = int(state.get("interval_sent", 0))
+        self._interval_dropped = int(state.get("interval_dropped", 0))
+        self._interval_delivered = int(state.get("interval_delivered", 0))
+        self._best_avg_acc = float(state.get("best_avg_acc", 0.0))
+        self._best_avg_acc_time = float(state.get("best_avg_acc_time", 0.0))
+
+        # 以磁盘 Excel 为准重建 (快照之后新增的采集也已落盘, 必须纳入)
+        self._rebuild_memory_from_excel()
+
+        # 通信总量: Excel 中已完成的各区间行求和 + 快照中尚未写入 Excel 的待定区间
+        # (快照的 interval_* 不含其最后一次采集行, 与 Excel 行无重复计算)
+        self.comm_stats = self._sum_comm_stats_from_excel()
+        self.comm_stats["total_sent"] += self._interval_sent
+        self.comm_stats["total_dropped"] += self._interval_dropped
+        self.comm_stats["total_delivered"] += self._interval_delivered
+
+    def _rebuild_memory_from_excel(self):
+        """从 CarryLog Excel 重建采集内存缓存 (断点恢复用).
+
+        - client_metrics.xlsx: Accuracy Sheet (含 T=0 初始行) 为准重建
+          _timestamps/_avg_acc/_client_acc; Loss Sheet 行与 Accuracy 行
+          (除去 T=0 初始行) 按顺序对齐, T=0 处损失以 NaN 占位;
+        - collect_count 以 Excel 实际行数为准;
+        - 历史平均最大准确率取 max(快照值, Excel 均值).
+        """
+        if not os.path.exists(self._metrics_path):
+            return
+        try:
+            wb = load_workbook(self._metrics_path, read_only=True)
+            try:
+                if "Accuracy" not in wb.sheetnames:
+                    return
+                acc_rows = list(wb["Accuracy"].iter_rows(values_only=True))[1:]
+                loss_rows = (list(wb["Loss"].iter_rows(values_only=True))[1:]
+                             if "Loss" in wb.sheetnames else [])
+            finally:
+                wb.close()
+        except Exception:
+            return  # Excel 损坏/不可读时保留快照值, 不阻断恢复
+        if not acc_rows:
+            return
+
+        self._timestamps = [float(r[0]) for r in acc_rows]
+        self._avg_acc = [float(r[-1]) for r in acc_rows]
+        # Loss Sheet 无 T=0 初始行, 前面以 NaN 占位对齐
+        loss_offset = len(acc_rows) - len(loss_rows)
+        self._avg_loss = ([float("nan")] * loss_offset +
+                          [float(r[-1]) for r in loss_rows])
+        self._client_acc = {name: [] for name in self.client_names}
+        self._client_loss = {name: [] for name in self.client_names}
+        for i, name in enumerate(self.client_names):
+            self._client_acc[name] = [float(r[1 + i]) for r in acc_rows]
+            self._client_loss[name] = ([float("nan")] * loss_offset +
+                                       [float(r[1 + i]) for r in loss_rows])
+        self.collect_count = len(acc_rows)
+
+        # 历史平均最大准确率 (Excel 覆盖断点前全部采集, 不小于快照值)
+        best_idx = max(range(len(self._avg_acc)),
+                       key=lambda k: self._avg_acc[k])
+        excel_best = self._avg_acc[best_idx]
+        if excel_best >= self._best_avg_acc:
+            self._best_avg_acc = excel_best
+            self._best_avg_acc_time = self._timestamps[best_idx]
+
+    def _sum_comm_stats_from_excel(self) -> dict:
+        """从 communication_stats.xlsx 汇总累计通信统计 (断点恢复用)."""
+        totals = {"total_sent": 0, "total_dropped": 0, "total_delivered": 0}
+        if not os.path.exists(self._comm_path):
+            return totals
+        try:
+            wb = load_workbook(self._comm_path, read_only=True)
+            try:
+                rows = list(wb.active.iter_rows(values_only=True))[1:]
+            finally:
+                wb.close()
+        except Exception:
+            return totals
+        for r in rows:
+            # 行格式: Time | sent | dropped | delivered | delivery_rate
+            if r is None or len(r) < 4:
+                continue
+            for key, idx in (("total_sent", 1), ("total_dropped", 2),
+                             ("total_delivered", 3)):
+                try:
+                    totals[key] += int(r[idx] or 0)
+                except (TypeError, ValueError):
+                    pass
+        return totals
+
     def get_best_avg_acc(self) -> tuple:
         """返回 (历史平均最大准确率, 对应仿真时间)."""
         return self._best_avg_acc, self._best_avg_acc_time

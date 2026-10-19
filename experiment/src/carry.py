@@ -25,6 +25,7 @@ import torch
 from src.client import AsyncDFLClient
 from src.communication import NeighborInfo
 from src.config_loader import resolve_method
+from src.checkpoint import CheckpointManager
 from src.data_loader import load_data, load_cifar10, dirichlet_partition, visualize_distribution, save_distribution_excel
 from src.link_quality import LinkQualityModel, GE_TRANSITION_PROB, DROP_PROB
 from src.logger import setup_carry_logger, setup_record_logger, setup_client_logger
@@ -61,10 +62,12 @@ class Event:
 class AsyncDFLSimulator:
     """异步 DFL 事件驱动仿真器."""
 
-    def __init__(self, config: dict, result_dir: str):
+    def __init__(self, config: dict, result_dir: str, resume: bool = False):
         self.config = config
         self.result_dir = result_dir
         os.makedirs(result_dir, exist_ok=True)
+        # 是否为断点恢复运行 (恢复后跳过 T=0 初始采集, 见 run())
+        self._resumed = False
 
         # 方法层选择 (none/pan/subset): 互斥校验 + PAN 自动导入与自动模型绑定
         # 幂等, 必须在所有下游读取 config["system"]["model"] 之前完成
@@ -195,6 +198,15 @@ class AsyncDFLSimulator:
         self.carry_logger = setup_carry_logger(
             result_dir, file_enabled=self.verbose_event_log)
         self.record_logger = setup_record_logger(result_dir)
+
+        # 断点管理 (周期性快照写入 <result_dir>/checkpoint/; 恢复在 __init__ 末尾执行)
+        ckpt_cfg = config.get("checkpoint", {}) or {}
+        ckpt_interval = float(ckpt_cfg.get("interval_seconds", 600) or 0)
+        ckpt_enabled = str(ckpt_cfg.get("enabled", True)).strip().lower() not in (
+            "false", "0", "no", "off")
+        self.checkpoint = CheckpointManager(
+            result_dir, interval_seconds=ckpt_interval,
+            enabled=ckpt_enabled, logger=self.carry_logger)
 
         # 算法选择 (DFedAvg / DFedSAM / DSpodFL / DSGD)
         self._algorithm = config.get("algorithm", "dfedavg").lower()
@@ -531,6 +543,16 @@ class AsyncDFLSimulator:
             extra={"tag": "总流程"},
         )
 
+        # 断点恢复: 在所有确定性初始化 (拓扑/数据划分/日志/对齐器等) 完成后,
+        # 用快照中的可变状态覆盖, 最大限度复用既有初始化逻辑
+        if resume:
+            if not CheckpointManager.has_checkpoint(result_dir):
+                raise FileNotFoundError(
+                    f"--resume 已指定, 但输出目录中不存在断点文件: "
+                    f"{CheckpointManager.checkpoint_path(result_dir)}\n"
+                    f"  请检查 --result-dir 是否指向曾运行并产生断点的输出目录.")
+            self.checkpoint.restore(self)
+
     def _init_clients(self):
         self.clients: List[AsyncDFLClient] = []
         self.client_loggers = []
@@ -644,23 +666,18 @@ class AsyncDFLSimulator:
         self.seq_counter += 1
         heapq.heappush(self.event_queue, event)
 
-    def run(self) -> dict:
-        """运行仿真主循环.
+    def _run_event_loop(self, max_events: int, progress_log_interval: int,
+                        sim_start_wall: float):
+        """事件驱动主循环 (由 run() 调用).
 
         终止语义: 所有客户端都至少完成 num_round 轮才停止.
         快设备完成 num_round 后继续训练 (不空闲等待), 直至最慢设备也达到 num_round.
         截止期限: 真实程序运行时间超过 deadline_hours 时强制停止.
         仿真时间闸门: 事件时间超过 system.sim_time_limit (虚拟秒) 时停止 (0=不限).
+        断点保存: 每次事件处理后按墙钟间隔周期性保存 (覆盖旧快照).
         """
-        # T=0 初始采集: 任务开始前记录所有客户端的初始准确率 (随机初始化, 约 1/num_class),
-        # 使准确率曲线从初始点开始, 而非第一次训练后采集的值
-        self._do_collect_initial()
-
-        max_events = self.num_round * self.n * 40
-        progress_log_interval = max(1, self.num_round // 20)
-        last_progress_round = 0
         import time as _real_time
-        sim_start_wall = _real_time.time()
+        last_progress_round = 0
 
         while self.event_queue and self.event_count < max_events:
             # 截止期限检查: 真实运行时间超过则强制停止
@@ -701,6 +718,9 @@ class AsyncDFLSimulator:
             if all(c.get_communication_round() >= self.num_round for c in self.clients):
                 break
 
+            # 周期性断点保存 (墙钟固定间隔, 覆盖旧快照控制磁盘占用)
+            self.checkpoint.maybe_save(self)
+
             min_round = min(c.get_communication_round() for c in self.clients)
             if min_round - last_progress_round >= progress_log_interval:
                 last_progress_round = min_round
@@ -717,6 +737,41 @@ class AsyncDFLSimulator:
                         f"已运行 {elapsed:.1f}s | 预计剩余 {eta:.1f}s",
                         extra={"tag": "进度"},
                     )
+
+    def run(self) -> dict:
+        """运行仿真主循环.
+
+        终止语义: 所有客户端都至少完成 num_round 轮才停止.
+        快设备完成 num_round 后继续训练 (不空闲等待), 直至最慢设备也达到 num_round.
+        截止期限: 真实程序运行时间超过 deadline_hours 时强制停止.
+        仿真时间闸门: 事件时间超过 system.sim_time_limit (虚拟秒) 时停止 (0=不限).
+        """
+        # T=0 初始采集: 任务开始前记录所有客户端的初始准确率 (随机初始化, 约 1/num_class),
+        # 使准确率曲线从初始点开始, 而非第一次训练后采集的值
+        # (断点恢复运行时跳过: 初始采集已在断点前完成, 见 __init__ 的 resume 分支)
+        if not self._resumed:
+            self._do_collect_initial()
+
+        max_events = self.num_round * self.n * 40
+        progress_log_interval = max(1, self.num_round // 20)
+        import time as _real_time
+        sim_start_wall = _real_time.time()
+
+        try:
+            self._run_event_loop(max_events, progress_log_interval, sim_start_wall)
+        except KeyboardInterrupt:
+            # 异常中断: 立即保存断点并保留文件 (不清理), 供 --resume 恢复续跑
+            try:
+                self.checkpoint.save(self, force=True)
+            except Exception as save_err:  # 保存失败不掩盖原始中断
+                self.carry_logger.warning(
+                    f"中断时保存断点失败: {save_err}", extra={"tag": "断点恢复"})
+            self.carry_logger.warning(
+                "收到 KeyboardInterrupt, 已保存断点并退出 | "
+                "断点文件保留 (训练异常中断不清理), 可使用 "
+                f"--result-dir {self.result_dir} --resume 恢复",
+                extra={"tag": "断点恢复"})
+            raise
 
         # 仿真结束前做最终采集
         self._do_collect(self._current_time)
@@ -757,7 +812,178 @@ class AsyncDFLSimulator:
             f"历史平均最大准确率={best_acc:.4f} @ T={best_acc_time:.2f}s",
             extra={"tag": "总流程"},
         )
+
+        # 训练正常结束 (含 deadline/sim_time_limit 停止): 清理断点状态文件,
+        # 实现缓存式效果 — 仅异常中断时保留 (见 run() 的 KeyboardInterrupt 分支)
+        self.checkpoint.cleanup()
         return summary
+
+    # ---------- 断点序列化 ----------
+    def _config_fingerprint(self) -> dict:
+        """配置校验指纹: 恢复时比对, 防止用不同配置恢复导致静默错配."""
+        sys_cfg = self.config["system"]
+        return {
+            "dataset": sys_cfg.get("dataset"),
+            "model": sys_cfg.get("model"),
+            "algorithm": str(self.config.get("algorithm", "dfedavg")).lower(),
+            "method": self._method,
+            "num_client": sys_cfg.get("num_client"),
+            "num_round": sys_cfg.get("num_round"),
+            "seed": self.seed,
+        }
+
+    def _validate_fingerprint(self, saved: dict):
+        """校验断点配置指纹与当前配置一致, 不一致则报错退出."""
+        if not saved:
+            return
+        current = self._config_fingerprint()
+        diff = {k: (saved.get(k), current.get(k))
+                for k in current if saved.get(k) != current.get(k)}
+        if diff:
+            detail = "; ".join(f"{k}: 断点={v[0]!r} vs 当前={v[1]!r}"
+                               for k, v in diff.items())
+            raise ValueError(
+                f"断点配置与当前配置不一致, 拒绝恢复: {detail}\n"
+                f"  请使用与断点相同的配置 (数据集/模型/算法/方法/客户端数/轮数/种子), "
+                f"或改用一致的结果目录.")
+
+    def get_checkpoint_state(self, inflight_dir: str) -> dict:
+        """序列化仿真器全量状态 (断点保存, 由 CheckpointManager 调用).
+
+        Args:
+            inflight_dir: 在途事件内存模型的落盘目录 (checkpoint/inflight/)
+
+        Returns:
+            可直接 torch.save 的 state dict (见 CHECKPOINT.md 状态清单)
+        """
+        events = []
+        for ev in self.event_queue:
+            item = {
+                "time": ev.time, "priority": ev.priority, "seq": ev.seq,
+                "etype": ev.etype.name, "client_id": ev.client_id,
+                "src": ev.src, "dst": ev.dst, "payload": None,
+            }
+            if ev.etype == EventType.MODEL_ARRIVE and ev.payload is not None:
+                info = ev.payload
+                payload_state = info.get_state()
+                # 在途模型此时还在内存 (尚未入信箱), 以 state_dict 落盘
+                if info.model is not None:
+                    model_file = os.path.join(inflight_dir, f"payload_{ev.seq}.pt")
+                    torch.save(info.model.state_dict(), model_file)
+                    payload_state["model_state_file"] = model_file
+                item["payload"] = payload_state
+            events.append(item)
+
+        return {
+            "sim_time": (self.event_queue[0].time if self.event_queue else 0.0),
+            "event_count": self.event_count,
+            "seq_counter": self.seq_counter,
+            "stats": dict(self.stats),
+            "train_finish_count": self._train_finish_count,
+            "events": events,
+            "rng": {
+                "python": random.getstate(),
+                "numpy": np.random.get_state(),
+                "torch": torch.get_rng_state(),
+            },
+            "topology": {
+                "adjacency": self.cm.get_adjacency_matrix(),
+                "topology_type": self.cm.get_topology_type(),
+            },
+            "link_quality": self.link_quality.get_state(),
+            "client_levels": list(self._client_levels),
+            "clients": [c.get_state() for c in self.clients],
+            "recorder": self.recorder.get_state(),
+            "barrier": {
+                "last_barrier_time": self._last_barrier_time,
+                "deadline_logged": self._barrier_deadline_logged,
+            },
+            "config_fingerprint": self._config_fingerprint(),
+        }
+
+    def load_checkpoint_state(self, state: dict, inflight_dir: str):
+        """从快照恢复仿真器状态 (断点恢复, 由 CheckpointManager 调用).
+
+        假设 __init__ 已完成全部确定性初始化 (拓扑/数据划分/日志/对齐器等),
+        此处仅用快照覆盖可变状态, 保证与断点前严格衔接.
+        """
+        # 0) 配置一致性校验 (不一致直接报错, 防止静默错配)
+        self._validate_fingerprint(state.get("config_fingerprint"))
+
+        # 1) 拓扑校验 (拓扑由 seed 确定性生成, 应与快照一致)
+        saved_adj = state["topology"]["adjacency"]
+        current_adj = self.cm.get_adjacency_matrix()
+        if saved_adj.shape != current_adj.shape or \
+                not np.array_equal(saved_adj, current_adj):
+            raise ValueError(
+                "断点中的拓扑邻接矩阵与当前初始化结果不一致 "
+                f"({saved_adj.shape} vs {current_adj.shape}), 拒绝恢复.")
+
+        # 3) 链路质量 (GE 状态矩阵 + 随机流)
+        self.link_quality.load_state(state["link_quality"])
+
+        # 4) 客户端 (模型/优化器/轮次/信箱/DSpodFL 状态)
+        if len(state["clients"]) != len(self.clients):
+            raise ValueError(
+                f"断点客户端数 {len(state['clients'])} 与当前 {len(self.clients)} 不一致")
+        for client, client_state in zip(self.clients, state["clients"]):
+            client.load_state(client_state)
+
+        # 5) 记录器内存态 (Excel 文件已落盘, 恢复后续写)
+        self.recorder.load_state(state["recorder"])
+
+        # 6) 壁垒评估进度
+        barrier = state.get("barrier", {})
+        self._last_barrier_time = barrier.get("last_barrier_time", -float('inf'))
+        self._barrier_deadline_logged = barrier.get("deadline_logged", False)
+
+        # 7) 事件队列 (含在途 MODEL_ARRIVE 负载)
+        num_class, image_dim, image_channel = assign_dataset(
+            self.config["system"]["dataset"])
+        self.event_queue = []
+        for item in state["events"]:
+            payload = None
+            if item.get("payload") is not None:
+                ps = item["payload"]
+                info = NeighborInfo.from_state(
+                    {k: v for k, v in ps.items() if k != "model_state_file"})
+                model_file = ps.get("model_state_file")
+                if model_file:
+                    if not os.path.isabs(model_file):
+                        model_file = os.path.join(
+                            inflight_dir, os.path.basename(model_file))
+                    if not os.path.exists(model_file):
+                        raise FileNotFoundError(
+                            f"断点不完整: 在途事件模型文件缺失 ({model_file}). "
+                            f"请从更早的完好断点恢复, 或删除该断点重新运行.")
+                    model = init_model(
+                        self.config["system"]["model"], num_class,
+                        image_channel, image_dim=image_dim,
+                        pan_cfg=self._pan_cfg)
+                    model.load_state_dict(torch.load(
+                        model_file, map_location="cpu", weights_only=False))
+                    info.model = model
+                payload = info
+            self.event_queue.append(Event(
+                time=item["time"], priority=item["priority"], seq=item["seq"],
+                etype=EventType[item["etype"]], client_id=item["client_id"],
+                src=item["src"], dst=item["dst"], payload=payload))
+        heapq.heapify(self.event_queue)
+
+        # 8) 全局随机流 (保证恢复后随机序列连续).
+        #    注意: 必须放在最后 — 上面的在途模型重建 (init_model) 会消耗
+        #    torch RNG, 若先恢复随机流再重建模型, 恢复后的随机流将偏离快照.
+        rng = state["rng"]
+        random.setstate(rng["python"])
+        np.random.set_state(rng["numpy"])
+        torch.set_rng_state(rng["torch"])
+
+        # 9) 计数器
+        self.seq_counter = state["seq_counter"]
+        self.event_count = state["event_count"]
+        self.stats = dict(state["stats"])
+        self._train_finish_count = state["train_finish_count"]
+        self._resumed = True
 
     @property
     def _current_time(self) -> float:

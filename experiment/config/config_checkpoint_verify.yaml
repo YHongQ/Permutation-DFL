@@ -1,0 +1,74 @@
+# ======================================================================
+# 断点恢复验证配置 (test_mode 模拟, 无 GPU 可跑)
+# ======================================================================
+# 用途: 配合 run_checkpoint_verify.py 验证
+#   1) 周期性快照生成与覆盖保存
+#   2) 异常中断 (kill) 后断点文件保留
+#   3) --result-dir + --resume 从断点续跑
+#   4) 正常结束后断点目录自动清理
+# test_mode=true: 跳过数据加载与实际训练/测试, 仅驱动事件流/信箱/链路逻辑
+# 运行: python run_checkpoint_verify.py
+#   (内部等价于分阶段执行:
+#    python run_experiment.py --config config/config_checkpoint_verify.yaml \
+#        --result-dir results/checkpoint_verify --checkpoint-interval 1
+#    python run_experiment.py --result-dir results/checkpoint_verify --resume)
+
+system:
+  num_client: 4                   # 小规模: 本机(慢盘+CPU)下完整跑完约 1~2 分钟
+  num_local_class: -1
+  non_iid_alpha: 0.3
+  dataset: "CIFAR10"
+  model: "AlexCifarNet"
+  i_seed: 414
+  num_round: 4                    # 足够长, 保证阶段1 能在运行中被kill (模拟异常中断)
+  deadline_hours: 0
+  sim_time_limit: 0
+  res_root: "results"
+  connected_matrix_density: 0.2
+  record_train_finish_interval: 1
+  device: "cpu"                  # 本机无 GPU
+  data_dir: "F:/HONG/Postgraduate/Federated Learning/CODE/DATA"
+  topology_type: "exp"
+  Compute_LevelRate: {"Low": 0.2, "Medium": 0.5, "High": 0.3}
+
+client:
+  lr: 0.01
+  batch_size: 128
+  num_local_epoch: 5
+  momentum: 0.9
+  weight_decay: 0.0
+  lr_schedule: "none"            # 验证用: 恒定 lr, 避免调度状态参与验证
+  aggregation_weight: "total"
+
+experiment:
+  test_mode: true                # 模拟跳过数据加载与实际训练/测试
+  shared_init: false
+
+client_level_ratio:
+  Low: 0.3
+  Medium: 0.5
+  High: 0.2
+
+analysis:
+  barrier: false
+  align: false
+  channel_align: false
+
+subset_construct:
+  enabled: false
+pan:
+  enabled: false
+dimat:
+  enabled: false
+tna:
+  enabled: false
+method:
+  name: "none"
+
+# 使用 DSpodFL: 覆盖偶发性采样流 (sporadic rng) 等算法层状态的保存/恢复路径
+algorithm: "dspodfl"
+
+# 断点: 3s 间隔 (仅验证用; 正式实验用默认 600s)
+checkpoint:
+  enabled: true
+  interval_seconds: 3

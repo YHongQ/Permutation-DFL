@@ -1750,3 +1750,117 @@ class AsyncDFLClient:
     def add_bytes_sent(self, num_bytes: int):
         """累计发送字节数."""
         self._total_bytes_sent += num_bytes
+
+    # ---------- 断点状态序列化 ----------
+    def get_state(self) -> dict:
+        """序列化客户端全量训练状态 (断点保存用).
+
+        包含: 模型参数 checkpoint、优化器状态 (SGD 动量)、学习率调度状态
+        (_dspodfl_lr)、当前通信轮次/step 进度、已发送轮次、每轮损失/时间、
+        通信量统计、设备异构状态、子集日程与邻居原型缓存、DSpodFL 偶发性
+        采样流与激活状态、信箱 (邻居模型磁盘缓存) 元数据.
+        """
+        dspodfl_state = None
+        if self._dspodfl_enabled:
+            dspodfl_state = {
+                "sporadic_rng": self._sporadic_rng.bit_generator.state,
+                "v_i_k": self._v_i_k,
+                "v_ij_k": dict(self._v_ij_k),
+                "dspodfl_aggr": (self._dspodfl_aggr if self._dspodfl_aggr is not None
+                                 else None),
+                "dspodfl_lr": self._dspodfl_lr,
+                "d_i": self._dspodfl_d_i,
+                "b_ij": dict(self._dspodfl_b_ij),
+                "local_epochs_k": self._local_epochs_k,
+                "last_grad_norm": self._last_grad_norm,
+                "nan_detected": self._dspodfl_nan_detected,
+                "prob_sgd_i": getattr(self, "_prob_sgd_i", None),
+                "neighbor_degrees": {int(k): int(v)
+                                     for k, v in self._neighbor_degrees.items()},
+                "degree_i": self._degree_i,
+            }
+        return {
+            "client_id": self._client_id,
+            "model_name": self._model_name,
+            "model": {k: v.cpu() for k, v in self._model.state_dict().items()},
+            "optimizer": (self._optimizer.state_dict()
+                          if self._optimizer is not None else None),
+            "communication_round": self._communication_round,
+            "start_time": self._start_time,
+            "sent_rounds": sorted(self._sent_rounds),
+            "round_loss": list(self._round_loss),
+            "round_time": list(self._round_time),
+            "total_bytes_sent": self._total_bytes_sent,
+            "trainsetSize": self._trainsetSize,
+            "compute_level": self._compute_level,
+            "transport_level": self._transport_level,
+            "device_frequency": self._device_frequency,
+            "heterogeneity_factor": self._heterogeneity_factor,
+            "local_train_rounds": self._local_train_rounds,
+            "cached_neighbor_protos": [p.cpu() for p in self._cached_neighbor_protos],
+            "cached_data_sizes": list(self._cached_data_sizes),
+            "dspodfl": dspodfl_state,
+            "mailbox": self.mailbox.get_state(),
+        }
+
+    def load_state(self, state: dict):
+        """从 get_state() 字典恢复客户端状态 (断点恢复用).
+
+        恢复顺序: 先加载模型参数, 再重建/复用优化器并加载其状态
+        (保证优化器动量缓冲区与模型参数正确绑定).
+        """
+        # --- 模型参数 ---
+        model_state = {k: v.cpu() for k, v in state["model"].items()}
+        self._model.load_state_dict(model_state)
+
+        # --- 优化器 (SGD 动量等) ---
+        if state.get("optimizer") is not None:
+            if self._optimizer is None:
+                self._optimizer = torch.optim.SGD(
+                    self._model.parameters(), lr=self._lr, momentum=self._momentum)
+            self._optimizer.load_state_dict(state["optimizer"])
+        else:
+            self._optimizer = None
+
+        # --- 轮次/step 进度 ---
+        self._communication_round = int(state["communication_round"])
+        self._start_time = float(state["start_time"])
+        self._sent_rounds = set(int(r) for r in state["sent_rounds"])
+        self._round_loss = list(state["round_loss"])
+        self._round_time = list(state["round_time"])
+        self._total_bytes_sent = int(state["total_bytes_sent"])
+        self._trainsetSize = int(state["trainsetSize"])
+
+        # --- 设备异构状态 ---
+        self._compute_level = state["compute_level"]
+        self._transport_level = state["transport_level"]
+        self._device_frequency = float(state["device_frequency"])
+        self._heterogeneity_factor = float(state["heterogeneity_factor"])
+
+        # --- 子集日程与邻居原型缓存 ---
+        self._local_train_rounds = int(state.get("local_train_rounds", 0))
+        self._cached_neighbor_protos = list(state.get("cached_neighbor_protos", []))
+        self._cached_data_sizes = list(state.get("cached_data_sizes", []))
+
+        # --- DSpodFL 偶发性采样流与激活状态 ---
+        ds = state.get("dspodfl")
+        if ds is not None and self._dspodfl_enabled:
+            self._sporadic_rng = np.random.default_rng()
+            self._sporadic_rng.bit_generator.state = ds["sporadic_rng"]
+            self._v_i_k = int(ds["v_i_k"])
+            self._v_ij_k = {int(k): int(v) for k, v in ds["v_ij_k"].items()}
+            self._dspodfl_aggr = ds.get("dspodfl_aggr")
+            self._dspodfl_lr = float(ds["dspodfl_lr"])
+            self._dspodfl_d_i = ds.get("d_i")
+            self._dspodfl_b_ij = {int(k): float(v) for k, v in ds.get("b_ij", {}).items()}
+            self._local_epochs_k = int(ds["local_epochs_k"])
+            self._last_grad_norm = float(ds["last_grad_norm"])
+            self._dspodfl_nan_detected = bool(ds["nan_detected"])
+            if ds.get("prob_sgd_i") is not None:
+                self._prob_sgd_i = float(ds["prob_sgd_i"])
+            self._neighbor_degrees = {int(k): int(v)
+                                      for k, v in ds.get("neighbor_degrees", {}).items()}
+            self._degree_i = int(ds.get("degree_i", 0))
+
+        # --- 信箱 (邻居模型磁盘缓存) ---
+        self.mailbox.load_state(state["mailbox"])

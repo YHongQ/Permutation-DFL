@@ -14,12 +14,26 @@
     --record-train-finish-interval N 每 N 次 TRAIN_FINISH 采集一次指标
     --method-name {none,pan,subset} 方法层 (method.name)
     --algorithm NAME                聚合算法 (algorithm)
+    --checkpoint-interval N         断点周期保存间隔 (秒, 覆盖 checkpoint.interval_seconds)
+
+断点恢复参数:
+    --result-dir PATH               显式指定输出目录 (跳过带时间戳的自动命名);
+                                    恢复任务通过该参数直接定位断点
+    --resume                        从 <result-dir>/checkpoint/ 恢复断点续跑
+                                    (须同时指定 --result-dir; 优先加载该目录内
+                                    config.yaml 保证配置一致)
 
 示例:
     python run_experiment.py --config config/config_default.yaml \
         --num-client 20 --dataset CIFAR100 --model AlexCifarNet \
         --i-seed 777 --non-iid-alpha 0.3 --record-train-finish-interval 5 \
         --method-name pan --algorithm dfedavg
+
+    # 指定输出目录运行 (周期性保存断点到该目录 checkpoint/ 子目录)
+    python run_experiment.py --config config/config_default.yaml --result-dir results/my_run
+
+    # 异常中断后恢复续跑
+    python run_experiment.py --result-dir results/my_run --resume
 """
 
 import os
@@ -78,6 +92,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help="方法层: none/pan/subset (覆盖 method.name)")
     parser.add_argument("--algorithm", type=str, default=None,
                         help="聚合算法: dfedavg/dfedsam/dspodfl/dsgd (覆盖 algorithm)")
+    parser.add_argument("--checkpoint-interval", "--checkpoint_interval",
+                        dest="checkpoint_interval",
+                        type=float, default=None,
+                        help="断点周期保存间隔 (秒, 覆盖 checkpoint.interval_seconds)")
+    # --- 断点恢复参数 ---
+    parser.add_argument("--result-dir", "--result_dir", dest="result_dir",
+                        type=str, default=None,
+                        help="显式指定输出目录 (跳过时间戳自动命名); "
+                             "恢复任务通过该参数直接定位断点")
+    parser.add_argument("--resume", action="store_true",
+                        help="从 --result-dir 指定的输出目录 checkpoint/ 子目录 "
+                             "恢复断点续跑 (须同时指定 --result-dir)")
     return parser
 
 
@@ -137,11 +163,38 @@ def main():
     override_path = args.config
     if override_path and not os.path.isabs(override_path):
         override_path = os.path.join(experiment_dir, override_path)
-    config = load_config(default_path, override_path)
+
+    # --- 结果目录与断点恢复 ---
+    # 恢复模式: 必须指定 --result-dir, 优先加载该目录内的 config.yaml
+    # (运行时的完整配置副本), 保证恢复配置与断点一致
+    if args.resume:
+        if not args.result_dir:
+            parser.error("--resume 需要同时指定 --result-dir <输出目录>")
+        result_dir = os.path.abspath(args.result_dir)
+        if not os.path.isdir(result_dir):
+            parser.error(f"--result-dir 不存在: {result_dir}")
+        saved_cfg_path = os.path.join(result_dir, "config.yaml")
+        if os.path.exists(saved_cfg_path):
+            with open(saved_cfg_path, "r", encoding="utf-8") as f:
+                config = yaml.safe_load(f) or {}
+            print(f"[run] 恢复模式: 已加载输出目录配置副本 {saved_cfg_path}")
+        else:
+            config = load_config(default_path, override_path)
+            print(f"[run] 警告: 输出目录内无 config.yaml, 回退到 --config 加载")
+    elif args.result_dir:
+        # 显式输出目录 (跳过带时间戳的自动命名, 便于已知路径恢复)
+        result_dir = os.path.abspath(args.result_dir)
+        os.makedirs(result_dir, exist_ok=True)
+        config = load_config(default_path, override_path)
+    else:
+        config = load_config(default_path, override_path)
 
     # 命令行参数覆盖 (优先级最高), 须在方法层解析与目录命名之前完成,
     # 使结果目录名体现命令行最新配置 (如 --model/--method-name/--algorithm)
     overridden = apply_cli_overrides(config, args)
+    if args.checkpoint_interval is not None:
+        config.setdefault("checkpoint", {})["interval_seconds"] = args.checkpoint_interval
+        overridden.append("checkpoint.interval_seconds")
     if overridden:
         print(f"[run] 命令行覆盖参数: {', '.join(overridden)}")
 
@@ -149,17 +202,20 @@ def main():
     # 必须在创建结果目录之前完成, 使目录名体现实际使用的模型 (如 ..._AlexCifarNetPAN_)
     method_name = resolve_method(config)
 
-    # 创建结果目录
-    res_root = config["system"].get("res_root", "results")
-    if not os.path.isabs(res_root):
-        res_root = os.path.join(experiment_dir, res_root)
-    dataset = config["system"]["dataset"]
-    model = config["system"]["model"]
+    # 聚合算法 (摘要输出用; 恢复/显式目录模式下同样需要)
     algorithm = str(config.get("algorithm", "dfedavg")).lower()
-    # 目录名包含: 数据集_模型_聚合算法_方法层_时间戳
-    # 例: CIFAR10_AlexCifarNetPAN_dfedavg_pan_20260924_114220
-    result_dir = MakeOutDir(res_root, dataset, model,
-                            algorithm=algorithm, method=method_name)
+
+    # 创建结果目录 (恢复/显式目录模式已在上面确定, 此处仅处理自动命名)
+    if not args.resume and not args.result_dir:
+        res_root = config["system"].get("res_root", "results")
+        if not os.path.isabs(res_root):
+            res_root = os.path.join(experiment_dir, res_root)
+        dataset = config["system"]["dataset"]
+        model = config["system"]["model"]
+        # 目录名包含: 数据集_模型_聚合算法_方法层_时间戳
+        # 例: CIFAR10_AlexCifarNetPAN_dfedavg_pan_20260924_114220
+        result_dir = MakeOutDir(res_root, dataset, model,
+                                algorithm=algorithm, method=method_name)
 
     # 保存配置副本
     with open(os.path.join(result_dir, "config.yaml"), "w", encoding="utf-8") as f:
@@ -178,8 +234,14 @@ def main():
     print(f"结果目录: {result_dir}")
     print(f"{'='*60}\n")
 
-    sim = AsyncDFLSimulator(config, result_dir)
-    summary = sim.run()
+    sim = AsyncDFLSimulator(config, result_dir, resume=args.resume)
+    try:
+        summary = sim.run()
+    except KeyboardInterrupt:
+        # 仿真器已在中断时保存断点并保留文件 (异常中断不清理)
+        print(f"\n[run] 训练被中断, 断点已保留于: {os.path.join(result_dir, 'checkpoint')}")
+        print(f"[run] 恢复命令: python run_experiment.py --result-dir {result_dir} --resume")
+        sys.exit(130)
 
     print(f"\n{'='*60}")
     print("实验完成!")

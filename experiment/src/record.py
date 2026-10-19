@@ -241,6 +241,45 @@ class Recorder:
         self._interval_dropped = 0
         self._interval_delivered = 0
 
+    def collect_initial_metrics(self, client_accs: List[float],
+                                client_names: List[str]):
+        """记录 T=0 (训练开始前) 的初始准确率, 仅写入 Accuracy Sheet.
+
+        与 collect_metrics 的区别:
+          - 训练尚未开始, 无损失值可记, 故不写 Loss Sheet (避免写入无意义的 0);
+          - 尚无通信发生, 故不写通信量/通信统计/链路质量表;
+          - 内存缓存中损失序列以 NaN 占位, 保持与 _timestamps 等长 (可视化对齐).
+
+        效果: 准确率曲线从随机初始化的准确率 (约 1/num_class) 开始,
+        而非第一次训练后采集的值.
+
+        Args:
+            client_accs: 各客户端 T=0 的测试准确率 (与 client_names 顺序一致)
+            client_names: 客户端名称列表
+        """
+        if not client_accs:
+            return
+        t0 = 0.0
+        self.collect_count += 1
+        self._timestamps.append(t0)
+
+        mean_acc = float(np.mean(client_accs))
+        # 写入 Accuracy Sheet: Time | client0_Accuracy | ... | AvgAccuracy
+        acc_row = [t0] + [float(x) for x in client_accs] + [mean_acc]
+        self._append_to_sheet(self._metrics_path, "Accuracy", acc_row)
+        self._avg_acc.append(mean_acc)
+
+        # 损失序列以 NaN 占位 (T=0 无损失测量), 保持可视化时与 _timestamps 等长
+        self._avg_loss.append(float("nan"))
+        for i, name in enumerate(client_names):
+            self._client_acc[name].append(float(client_accs[i]))
+            self._client_loss[name].append(float("nan"))
+
+        # 更新历史平均最大准确率 (T=0 通常不是最优, 但保持追踪逻辑一致)
+        if mean_acc > self._best_avg_acc:
+            self._best_avg_acc = mean_acc
+            self._best_avg_acc_time = t0
+
     def get_best_avg_acc(self) -> tuple:
         """返回 (历史平均最大准确率, 对应仿真时间)."""
         return self._best_avg_acc, self._best_avg_acc_time
@@ -285,6 +324,7 @@ class Recorder:
                  "采集机制: 事件驱动采集 (每次 TRAIN_FINISH 后做一次全局快照)",
                  "  Time 列记录仿真时间 (虚拟秒), 对应实际训练完成事件的时间点",
                  "  同一仿真时刻多个客户端完成时只采集一次 (去重)",
+                 "  T=0 行: 任务开始前记录的初始准确率 (随机初始化, 仅 Accuracy Sheet)",
                  ""]
         if summary:
             lines.append("[实验摘要]")

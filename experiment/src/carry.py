@@ -536,6 +536,10 @@ class AsyncDFLSimulator:
         截止期限: 真实程序运行时间超过 deadline_hours 时强制停止.
         仿真时间闸门: 事件时间超过 system.sim_time_limit (虚拟秒) 时停止 (0=不限).
         """
+        # T=0 初始采集: 任务开始前记录所有客户端的初始准确率 (随机初始化, 约 1/num_class),
+        # 使准确率曲线从初始点开始, 而非第一次训练后采集的值
+        self._do_collect_initial()
+
         max_events = self.num_round * self.n * 40
         progress_log_interval = max(1, self.num_round // 20)
         last_progress_round = 0
@@ -913,6 +917,22 @@ class AsyncDFLSimulator:
             f"完成: C{finished_client_id} R{finished_round} | "
             f"队列({len(sorted_clients)}): {' -> '.join(parts)}",
             extra={"tag": "队列快照"},
+        )
+
+    def _do_collect_initial(self):
+        """T=0 (任务开始前) 采集一次所有客户端的初始准确率并写入 Excel.
+
+        在事件循环启动前调用: 此时各客户端模型刚完成随机初始化 (尚未训练),
+        记录其测试准确率作为准确率曲线的起点 (约 1/num_class).
+        仅记录准确率 — 训练未开始, 无损失与通信可记 (见 Recorder.collect_initial_metrics).
+        """
+        accs = [c.test(test_mode=self.test_mode) for c in self.clients]
+        names = [c.get_client_name() for c in self.clients]
+        self.recorder.collect_initial_metrics(accs, names)
+        self.record_logger.info(
+            f"[采集 #{self.recorder.collect_count}] Time=0.00s (初始) | "
+            f"mean_acc={float(np.mean(accs)):.4f} | 已写入Excel",
+            extra={"tag": "指标收集"},
         )
 
     def _do_collect(self, t: float):

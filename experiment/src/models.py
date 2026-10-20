@@ -402,9 +402,16 @@ def init_model(model_name: str, num_class: int, image_channel: int,
             f"但数据集图像边长为 {image_dim}; 请在 config 的 system.model "
             f"中更换匹配的模型 (28×28→LeNet, 32×32→AlexCifarNet/CNN/ResNet/VGG)")
 
-    for m in model.modules():
-        if isinstance(m, (nn.Conv2d, nn.Linear)):
-            nn.init.xavier_normal_(m.weight)
-            if m.bias is not None:
-                nn.init.zeros_(m.bias)
+    # Xavier 初始化 (历史行为, 保证既有 AlexCifarNet/LeNet/CNN/ResNet 实验可比).
+    # VGG 族例外: torchvision VGG 的分类头为 3 层无 BN 的 Linear 堆叠
+    # (25088->4096->4096->num_classes), 对其施加 xavier_normal_ 会使初始 logits
+    # 方差过大 — 实证 VGG16_bn 初始 loss 7.15 (默认初始化仅 4.94), 即"过度自信的
+    # 错误预测", 800 步内无法恢复 (test_acc 0.9%); 保留 torchvision 默认
+    # kaiming_uniform 初始化则可正常训练 (同条件 test_acc 12.7%).
+    if model_name not in _VGG_FACTORY:
+        for m in model.modules():
+            if isinstance(m, (nn.Conv2d, nn.Linear)):
+                nn.init.xavier_normal_(m.weight)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
     return model

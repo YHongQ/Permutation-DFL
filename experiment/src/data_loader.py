@@ -249,11 +249,24 @@ def load_data(dataset_name: str, data_dir: str, download: bool = False):
 
     if name == "CIFAR100":
         _prepare_cifar100(data_dir)
-        tf_train, tf_test = _basic_transforms(name)
+        # 训练增强与 CIFAR10 保持一致 (RandomCrop+Flip); ResNet 等大容量模型
+        # 在无增强下容易对本地 Non-IID 子集过拟合, 增强对收敛质量至关重要
+        transform_train = transforms.Compose([
+            transforms.RandomHorizontalFlip(),
+            transforms.RandomCrop(32, padding=4),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.5071, 0.4865, 0.4409],
+                                 std=[0.2673, 0.2565, 0.2761]),
+        ])
+        transform_test = transforms.Compose([
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.5071, 0.4865, 0.4409],
+                                 std=[0.2673, 0.2565, 0.2761]),
+        ])
         trainset = _CIFAR100NoIntegrityCheck(
-            root=data_dir, train=True, download=False, transform=tf_train)
+            root=data_dir, train=True, download=False, transform=transform_train)
         testset = _CIFAR100NoIntegrityCheck(
-            root=data_dir, train=False, download=False, transform=tf_test)
+            root=data_dir, train=False, download=False, transform=transform_test)
         trainset.targets = torch.Tensor(trainset.targets)
         testset.targets = torch.Tensor(testset.targets)
         return trainset, testset

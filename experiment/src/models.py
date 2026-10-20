@@ -293,14 +293,29 @@ class _ResNetWithFeatures(tv_models.ResNet):
 
 
 def generate_resnet(num_classes=10, in_channels=3, model_name="ResNet18"):
-    """构造 torchvision ResNet (weights=None, 不依赖预训练权重下载)."""
+    """构造 torchvision ResNet (weights=None, 不依赖预训练权重下载).
+
+    CIFAR stem 适配 (32×32 输入, He et al. 2016 标准做法):
+      - conv1:   ImageNet 的 7×7 stride 2 → 3×3 stride 1 (保留输入分辨率)
+      - maxpool: ImageNet 的 3×3 stride 2 → Identity (不再下采样)
+    特征图边长变化: 32→32→16→8→4 (原 ImageNet stem: 32→16→8→4→2→1).
+
+    适配收益:
+      1. 保留空间信息, CIFAR 精度显著提升 (32×32 图像经 5 次下采样到 1×1
+         会丢失过多信息, 且与 ImageNet 预训练分辨率 224 的设计前提不符);
+      2. layer4 输出为 [B,512,4,4], BatchNorm 在 B=1 时仍有 16 个值/通道,
+         不再因尾批样本数=1 崩溃 (与 client.py 的尾批跳过双重保险).
+    参数量变化: conv1 由 7×7×3×64=9408 降为 3×3×3×64=1728 (总量 ~23.5M 基本不变),
+    通信量/模型大小不受影响.
+    """
     if model_name not in _RESNET_FACTORY:
         raise ValueError(f"Unsupported ResNet variant: {model_name}")
     model = _RESNET_FACTORY[model_name](weights=None)
     model.__class__ = _ResNetWithFeatures
-    if in_channels != 3:
-        model.conv1 = nn.Conv2d(in_channels, 64, kernel_size=(7, 7),
-                                stride=(2, 2), padding=(3, 3), bias=False)
+    # --- CIFAR (32×32) stem 适配: 3×3/s1 conv1 + 去掉 maxpool ---
+    model.conv1 = nn.Conv2d(in_channels, 64, kernel_size=3, stride=1,
+                            padding=1, bias=False)
+    model.maxpool = nn.Identity()
     fc_features = model.fc.in_features
     model.fc = nn.Linear(fc_features, num_classes)
     return model

@@ -1104,7 +1104,11 @@ class AsyncDFLClient:
                 num_workers=0)
             for ep in range(local_epochs):
                 for real_x, real_y in loader:
-                    if real_x.size(0) == 0:
+                    # BatchNorm 训练模式要求每通道 >1 个值: 跳过不足 2 样本的尾批
+                    # (子集大小 D(t) 满足 D≡1 (mod batch_size) 时尾批恰为 1 样本;
+                    #  ResNet 在 32×32 输入下 layer4 特征图为 1×1, 会直接抛
+                    #  ValueError: Expected more than 1 value per channel)
+                    if real_x.size(0) < 2:
                         continue
                     if self._sam_enabled and self._sam_minimizer is not None:
                         # DFedSAM: 两步梯度计算
@@ -1128,6 +1132,11 @@ class AsyncDFLClient:
             for ep in range(local_epochs):
                 for x, y in loader:
                     x, y = x.to(self._device), y.to(self._device)
+                    # BatchNorm 训练模式要求每通道 >1 个值: 跳过不足 2 样本的尾批
+                    # (客户端本地数据量满足 N≡1 (mod batch_size) 时尾批恰为 1 样本,
+                    #  对含 BatchNorm 的模型 (ResNet/VGG_bn) 会直接崩溃)
+                    if x.size(0) < 2:
+                        continue
                     if self._sam_enabled and self._sam_minimizer is not None:
                         # DFedSAM: 两步梯度计算
                         loss_val, grad_norm = self._train_step_sam(x, y, loss_fn)

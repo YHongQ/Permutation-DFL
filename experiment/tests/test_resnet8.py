@@ -44,7 +44,7 @@ def test_structure_and_param_count():
         f"期望 8 个权重层, 实际 {_count_weight_layers(model)}"
     n_params = sum(p.numel() for p in model.parameters())
     assert 70000 < n_params < 100000, f"参数量异常: {n_params}"
-    assert model.supported_dims == {32}
+    assert model.supported_dims == {32, 64}
 
 
 def test_cifar100_forward_shape():
@@ -112,17 +112,57 @@ def test_forward_with_features():
 
 
 def test_init_model_integration():
-    """init_model: 类别数参数化 + 维度校验 + Xavier 初始化已应用."""
+    """init_model: 类别数参数化 (32×32 CIFAR 口径) + Xavier 初始化已应用."""
     m100 = init_model("ResNet8", num_class=100, image_channel=3, image_dim=32)
     assert m100.fc.out_features == 100
     m10 = init_model("ResNet8", num_class=10, image_channel=3, image_dim=32)
     assert m10.fc.out_features == 10
-    # 64×64 输入应被拒绝 (supported_dims={32})
-    try:
-        init_model("ResNet8", num_class=200, image_channel=3, image_dim=64)
-        raise AssertionError("64×64 未被拒绝")
-    except ValueError:
-        pass
+
+
+def test_tinyimagenet_64x64_forward():
+    """TinyImageNet (64×64, 200 类): 前向输出 (B, 200), 特征图 64→64→32→16."""
+    model = ResNet8(num_classes=200)
+    model.eval()
+    x = torch.randn(2, 3, 64, 64)
+    with torch.no_grad():
+        out = model(x)
+        logits, feat = model.forward_with_features(x)
+    assert out.shape == (2, 200), f"输出形状异常: {tuple(out.shape)}"
+    assert logits.shape == (2, 200) and feat.shape == (2, 64)
+
+
+def test_tinyimagenet_64x64_feature_maps():
+    """64×64 输入下 CIFAR stem 保留分辨率: 64→64→32→16."""
+    model = ResNet8(num_classes=200)
+    x = torch.randn(1, 3, 64, 64)
+    with torch.no_grad():
+        h = model.relu(model.bn1(model.conv1(x)))
+        assert h.shape == (1, 16, 64, 64), f"stem 输出异常: {tuple(h.shape)}"
+        h = model.layer1(h)
+        assert h.shape == (1, 16, 64, 64)
+        h = model.layer2(h)
+        assert h.shape == (1, 32, 32, 32)
+        h = model.layer3(h)
+        assert h.shape == (1, 64, 16, 16), f"layer3 输出异常: {tuple(h.shape)}"
+
+
+def test_tinyimagenet_64x64_forward_backward():
+    """64×64 前向 + 反向传播 (BN 训练模式, batch>1)."""
+    torch.manual_seed(0)
+    model = ResNet8(num_classes=200)
+    model.train()
+    x = torch.randn(4, 3, 64, 64)
+    y = torch.randint(0, 200, (4,))
+    loss = nn.CrossEntropyLoss()(model(x), y)
+    loss.backward()
+    assert loss.item() > 0
+    assert all(p.grad is not None for p in model.parameters())
+
+
+def test_init_model_64x64_accepted():
+    """init_model: 64×64 (TinyImageNet) 输入被接受, fc 输出 200."""
+    m = init_model("ResNet8", num_class=200, image_channel=3, image_dim=64)
+    assert m.fc.out_features == 200
 
 
 def test_training_step_updates_weights():

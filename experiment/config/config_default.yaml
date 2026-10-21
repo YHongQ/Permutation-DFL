@@ -21,7 +21,8 @@
 #   TinyImageNet      64×64×3           200      100000/10000          ResNet18 / ResNet50 / VGG_bn (标准ImageNet stem)
 #
 #   可用模型: AlexCifarNet(默认, 10/100类) / AlexCifarNetPAN(仅 AlexCifarNet)
-#             LeNet(28×28) / CNN(32×32) / ResNet8(轻量, 32×32) /
+#             LeNet(28×28) / CNN(32×32) / ResNet8(轻量, 32×32/64×64) /
+#             MobileNetV2(CIFAR适配, 32×32, 别名MobileNet) /
 #             ResNet18|34|50|101|152 / VGG11|11_bn|13|13_bn|16|16_bn|19|19_bn
 #   ResNet stem 自适应: 32×32 输入用 CIFAR stem (3×3/s1, He et al. 2016);
 #             64×64 输入 (TinyImageNet) 保留标准 ImageNet stem (7×7/s2+maxpool).
@@ -43,7 +44,7 @@ system:
   num_local_class: -1               # 每客户端本地类别数, -1=全部类别
   non_iid_alpha: 0.5                # Dirichlet Non-IID 浓度参数; 越小越不均匀 (按数据集类别数划分)
   dataset: "CIFAR100"                # 数据集名称 (见上方配套表)
-  model: "ResNet18"             # 模型名称 (见上方配套表)
+  model: "ResNet8"             # 模型名称 (见上方配套表)
   i_seed: 1114                      # 全局随机种子
   num_round: 80000                    # 每客户端最少要完成的通信轮数 (快设备会跑更多轮, 直至最慢设备达到此值)
   deadline_hours: 24               # 仿真截止时限 (真实运行小时数), 超过则强制停止并保存结果; 0=不限

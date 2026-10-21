@@ -75,11 +75,14 @@ pkill -f run_experiment.py
 ```bash
 # CIFAR-100 + ResNet8 (轻量骨干, 内置 E=2 + weight_decay=5e-4 + cosine 调度)
 python run_cifar100_resnet8.py
-# 追加覆盖:
-python run_cifar100_resnet8.py --num-round 500 --lr 0.05 --method-name subset
-
+# CIFAR-100 + MobileNetV2 (CIFAR 适配版, 2.35M 参数)
+python run_cifar100_mobilenetv2.py
+# ImageNet (TinyImageNet-200, 64×64, 200类) + ResNet8
+python run_imagenet_resnet8.py
 # Tiny ImageNet + ResNet18
 python run_experiment.py --config config/config_tinyimagenet_resnet18.yaml
+# 追加覆盖 (示例):
+python run_cifar100_mobilenetv2.py --num-round 500 --lr 0.05 --method-name subset
 ```
 
 ## 5. 注意事项

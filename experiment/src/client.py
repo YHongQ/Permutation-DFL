@@ -975,6 +975,7 @@ class AsyncDFLClient:
                 num_epochs=num_epochs,
                 compute_level=self._compute_level,
                 heterogeneity_factor=self._heterogeneity_factor,
+                image_dim=self._image_dim,
             )
             self.logger.info(
                 f"训练时间估算 | N={num_samples} (子集={self._subset_constructor is not None}) | "

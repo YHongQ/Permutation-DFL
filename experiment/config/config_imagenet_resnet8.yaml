@@ -1,0 +1,42 @@
+# ImageNet (TinyImageNet-200) + ResNet8 实验组配置 (深合并覆盖 config_default.yaml)
+#
+# 数据集: system.dataset = "TinyImageNet" — 即过去代码 (past_code) 所称的
+#   IMAGENET: 64×64×3, 200 类, train 100k / val 10k (作测试集);
+#   数据须就位于 system.data_dir 下的 tiny-imagenet-200/ (首次运行自动解包 zip).
+# 模型: ResNet8 (8 个权重层, 9 万参数) — CIFAR stem (3×3/s1) 在 64×64 输入下
+#   特征图 64→64→32→16, 保留更多空间信息; fwd+bwd ≈ 9.0e8 FLOPs (64×64 实测,
+#   见 time_estimator.MODEL_FLOPS_BY_DIM).
+# 预处理: 与 past_code 语义对齐 (ColorJitter+Flip+Rotation, 无 Normalize;
+#   测试侧去 ColorJitter 保确定性; val 标签由 val_annotations.txt 解析).
+# 训练设置: E=2 + weight_decay=5e-4 + cosine (同 CIFAR100 配置的过拟合治理).
+#
+# 用法:
+#   python run_imagenet_resnet8.py
+# 或等价:
+#   python run_experiment.py --config config/config_imagenet_resnet8.yaml
+# 命令行可再覆盖任意参数 (优先级最高), 例如:
+#   ... --lr 0.05 --num-round 500 --method-name subset
+
+system:
+  dataset: "TinyImageNet"
+  model: "ResNet8"
+  num_client: 10
+  num_round: 300                  # 现实目标 (24h deadline 内可完成或明确截止)
+  deadline_hours: 24
+  non_iid_alpha: 0.5
+  record_train_finish_interval: 2
+
+# 显式指定算法, 使配置自包含 (dsgd 会强制 local_epoch=1)
+algorithm: "dfedavg"
+
+client:
+  lr: 0.1
+  batch_size: 128
+  num_local_epoch: 2              # 关键: 降低本地漂移与过拟合
+  weight_decay: 0.0005            # 关键: 正则化强度
+  lr_schedule: "cosine"           # 按通信轮次余弦衰减
+  lr_decay_gamma: 0.1
+  lr_decay_milestones: [0.5, 0.75]
+
+method:
+  name: "none"                    # 基线; 对比 subset 时改 "subset"

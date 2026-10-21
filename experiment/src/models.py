@@ -6,7 +6,8 @@
   - AlexCifarNetPAN: 带位置感知神经元的位置编码版本 (CVPR 2022, FedPAN)
   - LeNet          : 28×28 灰度数据集 (MNIST/FashionMNIST/EMNIST/QMNIST)
   - CNN            : 32×32 通用 CNN (CIFAR/SVHN)
-  - ResNet8        : 轻量 ResNet (CIFAR 32×32×3, 8 个权重层, ~7 万参数)
+  - ResNet8        : 轻量 ResNet (32×32 CIFAR / 64×64 TinyImageNet, 8 个权重层)
+  - MobileNetV2    : CIFAR 适配 MobileNetV2 (32×32×3, 倒残差块, ~350 万参数)
   - ResNet18/34/50 : torchvision ResNet (weights=None, 离线可用)
   - VGG11/VGG11_bn : torchvision VGG (weights=None, 离线可用)
 
@@ -297,22 +298,23 @@ class _ResNet8BasicBlock(nn.Module):
 
 
 class ResNet8(nn.Module):
-    """ResNet8 for CIFAR (32×32×3, 类别数参数化, 默认 10; CIFAR100 用 100).
+    """ResNet8 for CIFAR (32×32×3) 与 TinyImageNet (64×64×3), 类别数参数化.
 
     结构 (8 个权重层, FL 文献常用轻量骨干):
         conv1: 3×3, 16 通道 (保留输入分辨率, 不用 ImageNet 7×7 stem)
-        stage1: BasicBlock(16->16, stride 1)   32×32
-        stage2: BasicBlock(16->32, stride 2)   16×16
-        stage3: BasicBlock(32->64, stride 2)   8×8
+        stage1: BasicBlock(16->16, stride 1)   边长不变
+        stage2: BasicBlock(16->32, stride 2)   边长 /2
+        stage3: BasicBlock(32->64, stride 2)   边长 /2
         全局平均池化 -> fc(64 -> num_classes)
-    参数量约 7 万 (CIFAR10) / 6.9 万 (CIFAR100), 单样本前向约 6.4e7 FLOPs,
+    参数量约 7.8 万 (CIFAR10) / 8.4 万 (CIFAR100), 单样本前向约 7.5e7 FLOPs
+    (32×32 实测; 64×64 约 4 倍, 见 time_estimator.MODEL_FLOPS_BY_DIM),
     通信量极小 (~0.3MB), 适合作为异步 DFL 的轻量基线骨干.
 
     注: 含 BatchNorm, 依赖 client.py 训练循环中"尾批 <2 样本则跳过"的保护
     (BN 训练模式要求每通道 >1 个值).
     """
 
-    supported_dims = {32}
+    supported_dims = {32, 64}
 
     def __init__(self, num_classes: int = 10):
         super().__init__()
@@ -356,6 +358,116 @@ class ResNet8(nn.Module):
         out = self.layer1(out)
         out = self.layer2(out)
         out = self.layer3(out)
+        out = self.avgpool(out)
+        feat = torch.flatten(out, 1)
+        logits = self.fc(feat)
+        return logits, feat
+
+
+class _MobileNetV2Block(nn.Module):
+    """MobileNetV2 倒残差块: expand(1×1) -> depthwise(3×3) -> project(1×1).
+
+    - 中间通道 = in_planes × expansion;
+    - stride 仅作用于 depthwise 卷积 (标准 MobileNetV2 行为);
+    - stride=1 且 in/out通道一致时使用恒等残差 (use_res).
+    """
+
+    def __init__(self, in_planes: int, out_planes: int, expansion: int,
+                 stride: int = 1):
+        super().__init__()
+        self.stride = stride
+        self.use_res = (stride == 1 and in_planes == out_planes)
+        hidden = in_planes * expansion
+        layers = []
+        if expansion != 1:
+            layers += [nn.Conv2d(in_planes, hidden, kernel_size=1, bias=False),
+                       nn.BatchNorm2d(hidden),
+                       nn.ReLU6(inplace=True)]
+        layers += [
+            nn.Conv2d(hidden, hidden, kernel_size=3, stride=stride, padding=1,
+                      groups=hidden, bias=False),   # depthwise
+            nn.BatchNorm2d(hidden),
+            nn.ReLU6(inplace=True),
+            nn.Conv2d(hidden, out_planes, kernel_size=1, bias=False),
+            nn.BatchNorm2d(out_planes),
+        ]
+        self.conv = nn.Sequential(*layers)
+
+    def forward(self, x):
+        if self.use_res:
+            return x + self.conv(x)
+        return self.conv(x)
+
+
+class MobileNetV2(nn.Module):
+    """MobileNetV2 (CIFAR 适配版, 32×32×3, 类别数参数化, 默认 10).
+
+    CIFAR 适配 (与 kuangliu/pytorch-cifar 及大量 FL 论文的标准做法一致):
+      - conv1: 3×3 stride 1 (保留输入分辨率, 不用 ImageNet 的 stride 2);
+      - 第 2 个 stage 的 stride 由 2 改为 1.
+    结构: conv1(32) -> 7 组倒残差块 (通道 16->320, expansion 1/6) ->
+          conv2(1280) -> 全局平均池化 -> fc(1280 -> num_classes).
+    参数量约 350 万 (CIFAR-100 口径), 单样本前向约 1.2e8 FLOPs (实测见
+    time_estimator.MODEL_FLOPS), 是轻量级骨干的常用选择.
+
+    注: 含 BatchNorm, 依赖 client.py 训练循环中"尾批 <2 样本则跳过"的保护
+    (BN 训练模式要求每通道 >1 个值).
+    """
+
+    supported_dims = {32}
+
+    # (expansion, out_planes, num_blocks, stride); 第 2 组 stride=1 为 CIFAR 适配
+    CFG = [(1, 16, 1, 1),
+           (6, 24, 2, 1),
+           (6, 32, 3, 2),
+           (6, 64, 4, 2),
+           (6, 96, 3, 1),
+           (6, 160, 3, 2),
+           (6, 320, 1, 1)]
+
+    def __init__(self, num_classes: int = 10):
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, 32, kernel_size=3, stride=1, padding=1,
+                               bias=False)
+        self.bn1 = nn.BatchNorm2d(32)
+        self.relu6 = nn.ReLU6(inplace=True)
+        self.layers = self._make_layers(in_planes=32)
+        self.conv2 = nn.Conv2d(320, 1280, kernel_size=1, stride=1, padding=0,
+                               bias=False)
+        self.bn2 = nn.BatchNorm2d(1280)
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.fc = nn.Linear(1280, num_classes)
+
+    def _make_layers(self, in_planes: int) -> nn.Sequential:
+        layers = []
+        for expansion, out_planes, num_blocks, stride in self.CFG:
+            strides = [stride] + [1] * (num_blocks - 1)
+            for s in strides:
+                layers.append(_MobileNetV2Block(in_planes, out_planes,
+                                                expansion, s))
+                in_planes = out_planes
+        return nn.Sequential(*layers)
+
+    def _features(self, x):
+        out = self.relu6(self.bn1(self.conv1(x)))
+        out = self.layers(out)
+        out = self.relu6(self.bn2(self.conv2(out)))
+        return out
+
+    def forward(self, x):
+        out = self._features(x)
+        out = self.avgpool(out)
+        feat = torch.flatten(out, 1)
+        logits = self.fc(feat)
+        return logits
+
+    def forward_with_features(self, x):
+        """返回 (logits, features): features 为全局平均池化后的 1280 维向量.
+
+        与 AlexCifarNet/ResNet 系列保持同语义, 兼容 subset_constructor 的
+        PM 原型筛选路径.
+        """
+        out = self._features(x)
         out = self.avgpool(out)
         feat = torch.flatten(out, 1)
         logits = self.fc(feat)
@@ -493,6 +605,8 @@ def init_model(model_name: str, num_class: int, image_channel: int,
         model = CNN(num_classes=num_class, in_channels=image_channel)
     elif model_name == "ResNet8":
         model = ResNet8(num_classes=num_class)
+    elif model_name in ("MobileNetV2", "MobileNet"):
+        model = MobileNetV2(num_classes=num_class)
     elif model_name in _RESNET_FACTORY:
         model = generate_resnet(num_classes=num_class, in_channels=image_channel,
                                 model_name=model_name, image_dim=image_dim)

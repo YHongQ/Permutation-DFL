@@ -116,6 +116,10 @@ MODEL_FLOPS = {
     # ResNet8 (轻量 CIFAR 骨干, 32×32): 实测 fwd ≈ 7.5e7, fwd+bwd ≈ 2.25e8
     # (参数量仅 8.4 万, 通信量 ~0.3MB, 适合异步 DFL 轻量基线)
     "ResNet8": 2.25e8,
+    # MobileNetV2 (CIFAR 适配版, 32×32): 实测 fwd ≈ 5.3e8, fwd+bwd ≈ 1.59e9
+    # (倒残差块, 2.35M 参数; "MobileNet" 为其别名, 同值)
+    "MobileNetV2": 1.59e9,
+    "MobileNet": 1.59e9,
     # torchvision ResNet 系列 (32×32 实测 fwd+bwd)
     "ResNet18": 2.2e8,
     "ResNet34": 4.5e8,
@@ -133,6 +137,15 @@ MODEL_FLOPS = {
     "VGG19": 3.3e9,
     "VGG19_bn": 3.3e9,
     "VGG": 3.0e8,
+}
+
+# --- 按输入边长覆盖的 FLOPs (模型名, image_dim) -> fwd+bwd ---
+# 同一模型在不同输入边长下 FLOPs 差异巨大 (ResNet8 保留分辨率的 CIFAR stem
+# 在 64×64 下 FLOPs 约为 32×32 的 4 倍), 故按 (model_name, image_dim) 精确覆盖;
+# 未覆盖的组合回落到 MODEL_FLOPS (保持既有行为).
+MODEL_FLOPS_BY_DIM = {
+    # ResNet8 @ TinyImageNet (64×64): 实测 fwd ≈ 3.0e8, fwd+bwd ≈ 9.0e8
+    ("ResNet8", 64): 9.0e8,
 }
 
 # --- 默认基础带宽 (字节/秒) ---
@@ -177,6 +190,7 @@ def estimate_compute_time(
     num_epochs: int,
     compute_level: str,
     heterogeneity_factor: float = 1.0,
+    image_dim: int = None,
 ) -> float:
     """估算本地训练时间 (秒).
 
@@ -189,11 +203,17 @@ def estimate_compute_time(
         num_epochs: 本地 epoch 数 R
         compute_level: 计算等级 ("Low"/"Medium"/"High")
         heterogeneity_factor: 随机异构因子 (1.0=无波动, 0.8~1.2)
+        image_dim: 输入边长 (可选); 提供时优先查 MODEL_FLOPS_BY_DIM
+                   的 (模型, 边长) 覆盖值 (如 ResNet8@64), 未覆盖则回落
+                   MODEL_FLOPS (向后兼容)
 
     Returns:
         训练时间 (秒)
     """
-    f_model = MODEL_FLOPS.get(model_name, 1e8)
+    if image_dim is not None and (model_name, image_dim) in MODEL_FLOPS_BY_DIM:
+        f_model = MODEL_FLOPS_BY_DIM[(model_name, image_dim)]
+    else:
+        f_model = MODEL_FLOPS.get(model_name, 1e8)
     f_i = DEVICE_FREQUENCY.get(compute_level, DEVICE_FREQUENCY["Medium"])
     effective_capacity = f_i * heterogeneity_factor
     if effective_capacity <= 0:

@@ -97,6 +97,22 @@ class AsyncDFLClient:
         if self._aggregation_weight not in ("total", "subset"):
             self._aggregation_weight = "total"
 
+        # 正则化与学习率调度 (对抗客户端过拟合: 本地 E 个 epoch 反复训练同一
+        # Non-IID 子集, 无正则时训练损失可降至 ~0 而测试精度停滞, 见
+        # config 中 client.weight_decay / client.lr_schedule 注释).
+        # 默认 0 / "none" 保持历史行为, 保证既有实验可比.
+        self._weight_decay = float(client_cfg.get("weight_decay", 0.0) or 0.0)
+        self._lr_schedule = str(client_cfg.get("lr_schedule", "none")).lower()
+        if self._lr_schedule not in ("none", "step", "cosine"):
+            raise ValueError(
+                f"client.lr_schedule 仅支持 none/step/cosine, 实际: {self._lr_schedule}")
+        self._lr_decay_gamma = float(client_cfg.get("lr_decay_gamma", 0.1))
+        # step 调度里程碑 (相对 num_round 的比例列表, 如 [0.5, 0.75])
+        self._lr_decay_milestones = [float(m) for m in
+                                     client_cfg.get("lr_decay_milestones", [0.5, 0.75])]
+        # cosine 调度周期 (总轮次, 取 system.num_round)
+        self._num_round_total = int(config.get("system", {}).get("num_round", 0) or 0)
+
         # 通信量统计
         self._total_bytes_sent = 0  # 累计发送字节数
         self._model_size_original = get_model_size_bytes(self._model)  # 原始模型大小 (字节)
@@ -966,6 +982,31 @@ class AsyncDFLClient:
         return 0.0
 
     # ---------- 训练 ----------
+    def _apply_lr_schedule(self):
+        """按通信轮次应用学习率调度 (step / cosine).
+
+        step:   越过里程碑 (相对 num_round 的比例) 时乘以 gamma
+        cosine: lr(k) = lr × 0.5 × (1 + cos(π·k/T)), T = num_round
+        轮次 k 取客户端自身 communication_round (异步 DFL 下各客户端略有参差).
+        与 DSpodFL/DFedSAM 自带调度同时开启时, 后者优先 (各自语义独立).
+        """
+        if self._optimizer is None:
+            return
+        k = max(self._communication_round, 0)
+        if self._lr_schedule == "step":
+            factor = 1.0
+            for ratio in self._lr_decay_milestones:
+                if self._num_round_total > 0 and k >= ratio * self._num_round_total:
+                    factor *= self._lr_decay_gamma
+            new_lr = self._lr * factor
+        elif self._lr_schedule == "cosine":
+            T = self._num_round_total if self._num_round_total > 0 else max(k + 1, 1)
+            new_lr = self._lr * 0.5 * (1.0 + float(np.cos(np.pi * min(k, T) / T)))
+        else:
+            return
+        for param_group in self._optimizer.param_groups:
+            param_group["lr"] = new_lr
+
     def train(self, test_mode: bool = False, return_gradient: bool = False):
         """本地训练 (支持 DSpodFL 偶发性计算).
 
@@ -1043,7 +1084,12 @@ class AsyncDFLClient:
         self._model.to(self._device)
         if self._optimizer is None:
             self._optimizer = torch.optim.SGD(
-                self._model.parameters(), lr=self._lr, momentum=self._momentum)
+                self._model.parameters(), lr=self._lr, momentum=self._momentum,
+                weight_decay=self._weight_decay)
+        # 学习率调度 (按通信轮次 k 衰减, 对抗后期过拟合/震荡).
+        # 注意: 异步 DFL 下各客户端轮次略有参差, 调度按各自 communication_round 执行.
+        elif self._lr_schedule != "none":
+            self._apply_lr_schedule()
         # DSpodFL: 应用当前学习率 α(k) (修复 inverse 调度死代码; constant 模式
         # 下 α(k)=lr, 与 DFedAvg 完全一致)
         if self._dspodfl_enabled:

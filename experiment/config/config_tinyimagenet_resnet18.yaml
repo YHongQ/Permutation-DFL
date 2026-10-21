@@ -1,0 +1,34 @@
+# Tiny ImageNet 200 + ResNet18 实验组配置 (深合并覆盖 config_default.yaml)
+#
+# 骨干网络: ResNet18 (标准 ImageNet stem, 7×7/s2 + maxpool) —
+#   Tiny ImageNet (64×64) 论文中 ResNet 系列的标准用法, 与主流做法一致.
+# 训练设置 (针对多类 Non-IID 的过拟合问题, 详见 config_default.yaml 中
+#   client.weight_decay / client.lr_schedule 注释):
+#   - num_local_epoch: 2 (原 5 过大: 每轮本地漂移远 + 过拟合, 且压缩轮数吞吐)
+#   - weight_decay: 0.0005 (主流 FL 论文标准值, 抑制本地记忆)
+#   - lr_schedule: cosine (按通信轮次衰减, 后期细化)
+#
+# 用法:
+#   python run_experiment.py --config config/config_tinyimagenet_resnet18.yaml
+# 覆盖方法层/算法 (命令行优先级最高):
+#   ... --method-name none --algorithm dfedavg
+
+system:
+  dataset: "TinyImageNet"
+  model: "ResNet18"
+  num_client: 10
+  num_round: 2000                  # 现实目标 (24h deadline 内可完成或明确截止)
+  deadline_hours: 24
+  non_iid_alpha: 0.5
+  record_train_finish_interval: 2
+
+client:
+  lr: 0.1
+  num_local_epoch: 2               # 关键: 降低本地漂移与过拟合, 轮数吞吐 ×2.5
+  weight_decay: 0.0005             # 关键: 抑制客户端对本地 Non-IID 子集的记忆
+  lr_schedule: "cosine"            # 按通信轮次余弦衰减
+  lr_decay_gamma: 0.1
+  lr_decay_milestones: [0.5, 0.75]
+
+method:
+  name: "none"                     # 基线; 对比 subset 时改 "subset"

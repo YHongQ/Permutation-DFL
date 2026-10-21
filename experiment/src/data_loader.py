@@ -3,9 +3,10 @@
 
 新增功能（对齐 past_code/utils.py::load_data）:
   - load_data 统一分发器: CIFAR10 / CIFAR100 / EMNIST / FashionMNIST /
-    QMNIST / SVHN / MNIST(数据就绪后可用)
+    QMNIST / SVHN / MNIST(数据就绪后可用) / TinyImageNet
   - 数据自动准备: CIFAR100 解包 tar.gz、QMNIST 从 zip 解压 gunzip、
-    EMNIST letters 标签 1-26 重映射为 0-25、SVHN 跳过 MD5 校验
+    EMNIST letters 标签 1-26 重映射为 0-25、SVHN 跳过 MD5 校验、
+    TinyImageNet 解包 zip (train split 训练, val split 作测试集)
   - dirichlet_partition 返回类别分布矩阵 ClientClassDistribution
   - visualize_distribution: 绘制热图 + 堆积柱状图
   - save_distribution_excel: 保存类别分布到 Excel
@@ -18,6 +19,7 @@
   - QMNIST (28×28×1, 10类)    -> LeNet   (train 60000 / test10k 10000)
   - SVHN (32×32×3, 10类)      -> AlexCifarNet / CNN / ResNet / VGG
   - MNIST (28×28×1, 10类)     -> LeNet (数据未就绪时不验证)
+  - TinyImageNet (64×64×3, 200类) -> ResNet(标准ImageNet stem)/VGG_bn
 """
 
 import gzip
@@ -218,6 +220,8 @@ _NORM_STATS = {
     "QMNIST": ((0.1307,), (0.3081,)),
     "CIFAR100": ((0.5071, 0.4865, 0.4409), (0.2673, 0.2565, 0.2761)),
     "SVHN": ((0.4377, 0.4438, 0.4728), (0.1980, 0.2010, 0.1970)),
+    # Tiny ImageNet: 采用 ImageNet 统计量 (Tiny ImageNet 论文通用做法)
+    "TinyImageNet": ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
 }
 
 
@@ -231,6 +235,134 @@ def _basic_transforms(name: str):
     return transform, transform
 
 
+# ----------------------------------------------------------------------
+# Tiny ImageNet 200 (64×64×3, 200 类)
+# 目录结构 (官方 tiny-imagenet-200.zip 解压后):
+#   tiny-imagenet-200/
+#     train/<wnid>/images/*.JPEG        (200 类 × 500 = 100,000)
+#     train/<wnid>/<wnid>_boxes.txt     (标注框, 不用)
+#     val/images/*.JPEG                 (10,000, 平铺在同一目录)
+#     val/val_annotations.txt           (每行: image\twnid\tx1\ty1\tx2\ty2)
+#     test/images/*.JPEG                (10,000, 无公开标签, 不使用)
+#     wnids.txt / words.txt
+# 训练/测试划分 (与 Tiny ImageNet 论文一致): train  split 训练,
+# val split 作测试集; test split 无标签不使用.
+# ----------------------------------------------------------------------
+
+class _TinyImageNetVal(torch.utils.data.Dataset):
+    """Tiny ImageNet 验证集: 图像平铺在 val/images/, 标签来自 val_annotations.txt.
+
+    每行格式: <image_name>\\t<wnid>\\t<x1>\\t<y1>\\t<x2>\\t<y2>
+    标签索引由 wnids.txt 排序确定 (0..199), 与 train 的 ImageFolder 一致.
+    少数灰度图 ('L' 模式) 统一转 RGB, 避免 batch collate 通道数不一致.
+    """
+
+    def __init__(self, root: str, wnid_to_idx: Dict[str, int], transform=None):
+        ann_path = os.path.join(root, "val", "val_annotations.txt")
+        if not os.path.exists(ann_path):
+            raise FileNotFoundError(f"Tiny ImageNet 标注文件不存在: {ann_path}")
+        self.samples = []
+        with open(ann_path, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.strip().split("\t")
+                if len(parts) < 2:
+                    continue
+                img_name, wnid = parts[0], parts[1]
+                if wnid not in wnid_to_idx:
+                    raise ValueError(
+                        f"val 标注中的 wnid {wnid} 不在 wnids.txt 中")
+                self.samples.append(
+                    (os.path.join(root, "val", "images", img_name),
+                     wnid_to_idx[wnid]))
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+        path, label = self.samples[index]
+        img = Image.open(path).convert("RGB")
+        if self.transform is not None:
+            img = self.transform(img)
+        return img, label
+
+
+def _prepare_tiny_imagenet(data_dir: str) -> str:
+    """Tiny ImageNet 自动准备: 若解压目录缺失则从 zip 解包 (幂等).
+
+    返回 tiny-imagenet-200 根目录.
+    """
+    root = os.path.join(data_dir, "tiny-imagenet-200")
+    if os.path.isdir(os.path.join(root, "train")):
+        return root
+    zip_path = os.path.join(data_dir, "tiny-imagenet-200.zip")
+    if not os.path.exists(zip_path):
+        raise FileNotFoundError(
+            f"Tiny ImageNet 数据未就绪: {data_dir} 下既无 tiny-imagenet-200/ "
+            f"解压目录, 也无 tiny-imagenet-200.zip; 请先放置官方数据包 "
+            f"(http://cs231n.stanford.edu/tiny-imagenet-200.zip)")
+    print(f"[data] 首次运行自动解包 Tiny ImageNet: {zip_path}")
+    import zipfile
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(data_dir)
+    if not os.path.isdir(os.path.join(root, "train")):
+        raise RuntimeError(f"解压后仍未找到 {root}/train, 请检查 zip 内容")
+    return root
+
+
+def load_tiny_imagenet(data_dir: str, download: bool = True):
+    """加载 Tiny ImageNet 200, 返回 (trainset, testset).
+
+    - trainset: train split (100,000 张, ImageFolder 结构, 带标准增强)
+    - testset:  val split (10,000 张, 由 val_annotations.txt 提供标签)
+    增强 (Tiny ImageNet 论文标准): RandomCrop(64, padding=8) + RandomHorizontalFlip;
+    归一化: ImageNet 统计量.
+    """
+    root = _prepare_tiny_imagenet(data_dir)
+
+    # wnid -> 标签索引 (0..199); ImageFolder 按类名字典序分配, 二者必须一致
+    wnids_path = os.path.join(root, "wnids.txt")
+    with open(wnids_path, "r", encoding="utf-8") as f:
+        wnids = [w.strip() for w in f if w.strip()]
+    wnid_to_idx = {w: i for i, w in enumerate(sorted(wnids))}
+    if len(wnid_to_idx) != 200:
+        raise ValueError(f"wnids.txt 应含 200 个类别, 实际 {len(wnid_to_idx)}")
+
+    # 少数灰度图统一转 3 通道 (ImageFolder 的 transform 输入为 PIL 图像)
+    to_rgb = transforms.Lambda(lambda img: img.convert("RGB"))
+
+    transform_train = transforms.Compose([
+        to_rgb,
+        transforms.RandomCrop(64, padding=8),
+        transforms.RandomHorizontalFlip(),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=_NORM_STATS["TinyImageNet"][0],
+                             std=_NORM_STATS["TinyImageNet"][1]),
+    ])
+    transform_test = transforms.Compose([
+        to_rgb,
+        transforms.ToTensor(),
+        transforms.Normalize(mean=_NORM_STATS["TinyImageNet"][0],
+                             std=_NORM_STATS["TinyImageNet"][1]),
+    ])
+
+    trainset = torchvision.datasets.ImageFolder(
+        root=os.path.join(root, "train"), transform=transform_train)
+    testset = _TinyImageNetVal(root, wnid_to_idx, transform=transform_test)
+
+    # 校验 ImageFolder 的类别映射与 wnids.txt 排序一致
+    img_folder_idx = trainset.class_to_idx
+    if img_folder_idx != wnid_to_idx:
+        raise ValueError(
+            "ImageFolder 类别映射与 wnids.txt 不一致, 请检查数据目录: "
+            f"{img_folder_idx} vs {wnid_to_idx}")
+
+    # targets 转 float Tensor (兼容 dirichlet_partition 的 nonzero 匹配).
+    # ImageFolder 的 targets 即类别索引, 且 class_to_idx 已校验与 wnid_to_idx 一致.
+    trainset.targets = torch.Tensor(trainset.targets)
+    return trainset, testset
+
+
 def load_data(dataset_name: str, data_dir: str, download: bool = False):
     """统一数据加载入口: 按数据集名返回 (trainset, testset).
 
@@ -239,13 +371,16 @@ def load_data(dataset_name: str, data_dir: str, download: bool = False):
 
     Args:
         dataset_name: CIFAR10 / CIFAR100 / EMNIST / FashionMNIST /
-                      QMNIST / SVHN / MNIST
+                      QMNIST / SVHN / MNIST / TinyImageNet
         data_dir: 数据根目录 (config 的 system.data_dir)
         download: 是否允许 torchvision 下载 (默认 False, 离线环境)
     """
     name = dataset_name
     if name == "CIFAR10":
         return load_cifar10(data_dir, download=download)
+
+    if name == "TinyImageNet":
+        return load_tiny_imagenet(data_dir, download=download)
 
     if name == "CIFAR100":
         _prepare_cifar100(data_dir)
@@ -319,7 +454,7 @@ def load_data(dataset_name: str, data_dir: str, download: bool = False):
 
     raise ValueError(
         f"Unsupported dataset: {dataset_name} (支持: CIFAR10/CIFAR100/EMNIST/"
-        f"FashionMNIST/QMNIST/SVHN/MNIST)")
+        f"FashionMNIST/QMNIST/SVHN/MNIST/TinyImageNet)")
 
 
 def dirichlet_partition(trainset, num_clients: int, alpha: float,

@@ -292,30 +292,34 @@ class _ResNetWithFeatures(tv_models.ResNet):
         return logits, feat
 
 
-def generate_resnet(num_classes=10, in_channels=3, model_name="ResNet18"):
+def generate_resnet(num_classes=10, in_channels=3, model_name="ResNet18",
+                    image_dim: int = 32):
     """构造 torchvision ResNet (weights=None, 不依赖预训练权重下载).
 
-    CIFAR stem 适配 (32×32 输入, He et al. 2016 标准做法):
-      - conv1:   ImageNet 的 7×7 stride 2 → 3×3 stride 1 (保留输入分辨率)
-      - maxpool: ImageNet 的 3×3 stride 2 → Identity (不再下采样)
-    特征图边长变化: 32→32→16→8→4 (原 ImageNet stem: 32→16→8→4→2→1).
-
-    适配收益:
-      1. 保留空间信息, CIFAR 精度显著提升 (32×32 图像经 5 次下采样到 1×1
-         会丢失过多信息, 且与 ImageNet 预训练分辨率 224 的设计前提不符);
-      2. layer4 输出为 [B,512,4,4], BatchNorm 在 B=1 时仍有 16 个值/通道,
-         不再因尾批样本数=1 崩溃 (与 client.py 的尾批跳过双重保险).
-    参数量变化: conv1 由 7×7×3×64=9408 降为 3×3×3×64=1728 (总量 ~23.5M 基本不变),
-    通信量/模型大小不受影响.
+    stem 按输入边长自适应 (与主流论文一致):
+      - image_dim <= 32 (CIFAR/SVHN): CIFAR stem (He et al. 2016 标准做法)
+          conv1 7×7 stride2 → 3×3 stride1, maxpool → Identity;
+          特征图 32→32→16→8→4 (原 ImageNet stem 会压到 1×1, 丢信息且使
+          BatchNorm 对尾批=1 样本脆弱).
+      - image_dim >= 64 (TinyImageNet): 保留 torchvision 标准 ImageNet stem
+          (7×7 stride2 + 3×3 stride2 maxpool), 64→32→16→8→4;
+          与 Tiny ImageNet 论文中 ResNet 系列的标准用法完全一致.
     """
     if model_name not in _RESNET_FACTORY:
         raise ValueError(f"Unsupported ResNet variant: {model_name}")
     model = _RESNET_FACTORY[model_name](weights=None)
     model.__class__ = _ResNetWithFeatures
-    # --- CIFAR (32×32) stem 适配: 3×3/s1 conv1 + 去掉 maxpool ---
-    model.conv1 = nn.Conv2d(in_channels, 64, kernel_size=3, stride=1,
-                            padding=1, bias=False)
-    model.maxpool = nn.Identity()
+    if image_dim is not None and image_dim <= 32:
+        # --- CIFAR (32×32) stem 适配: 3×3/s1 conv1 + 去掉 maxpool ---
+        model.conv1 = nn.Conv2d(in_channels, 64, kernel_size=3, stride=1,
+                                padding=1, bias=False)
+        model.maxpool = nn.Identity()
+    elif in_channels != 3:
+        # 64×64 输入但非 3 通道 (灰度等): 仅替换首 conv 的输入通道,
+        # 保留 ImageNet stem 结构 (7×7/s2 + maxpool)
+        model.conv1 = nn.Conv2d(in_channels, 64, kernel_size=7, stride=2,
+                                padding=3, bias=False)
+    # 3 通道 64×64: 完全保留 torchvision 默认 ImageNet stem
     fc_features = model.fc.in_features
     model.fc = nn.Linear(fc_features, num_classes)
     return model
@@ -387,7 +391,7 @@ def init_model(model_name: str, num_class: int, image_channel: int,
         model = CNN(num_classes=num_class, in_channels=image_channel)
     elif model_name in _RESNET_FACTORY:
         model = generate_resnet(num_classes=num_class, in_channels=image_channel,
-                                model_name=model_name)
+                                model_name=model_name, image_dim=image_dim)
     elif model_name in _VGG_FACTORY:
         model = generate_vgg(num_classes=num_class, in_channels=image_channel,
                              model_name=model_name)

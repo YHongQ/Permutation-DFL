@@ -18,27 +18,32 @@
 #   FashionMNIST      28×28×1           10       60000/10000           LeNet
 #   QMNIST            28×28×1           10       60000/10000           LeNet   (test 取 test10k 子集)
 #   MNIST             28×28×1           10       60000/10000           LeNet   (数据未就绪, 暂不可跑)
+#   TinyImageNet      64×64×3           200      100000/10000          ResNet18 / ResNet50 / VGG_bn (标准ImageNet stem)
 #
 #   可用模型: AlexCifarNet(默认, 10/100类) / AlexCifarNetPAN(仅 AlexCifarNet)
 #             LeNet(28×28) / CNN(32×32) / ResNet18|34|50|101|152 / VGG11|11_bn|13|13_bn|16|16_bn|19|19_bn
+#   ResNet stem 自适应: 32×32 输入用 CIFAR stem (3×3/s1, He et al. 2016);
+#             64×64 输入 (TinyImageNet) 保留标准 ImageNet stem (7×7/s2+maxpool).
 #   不配套时会给出明确报错 (如 LeNet 配 32×32 数据集).
-#   数据就绪状态: CIFAR10/CIFAR100/EMNIST/FashionMNIST/QMNIST/SVHN 均已就位于
-#   system.data_dir (CIFAR100 首次运行自动解包 tar.gz, QMNIST 自动从 zip 准备).
-#   注: CIFAR10 保留 RandomCrop+Flip 训练增强 (与历史实验一致); 其余数据集
-#       为 ToTensor+标准化 (无增强). CelebA/IMAGENET 暂不支持 (数据未就绪).
+#   数据就绪状态: CIFAR10/CIFAR100/EMNIST/FashionMNIST/QMNIST/SVHN/TinyImageNet
+#                均已就位于 system.data_dir (CIFAR100 首次运行自动解包 tar.gz,
+#                QMNIST 自动从 zip 准备, TinyImageNet 自动从 zip 解包).
+#   注: CIFAR10/CIFAR100/TinyImageNet 带 RandomCrop+Flip 训练增强 (与主流论文
+#       一致); 其余数据集为 ToTensor+标准化 (无增强). CelebA/IMAGENET 暂不支持
+#       (数据未就绪).
 system:
   num_client: 10                    # 客户端数量
   num_local_class: -1               # 每客户端本地类别数, -1=全部类别
   non_iid_alpha: 0.5                # Dirichlet Non-IID 浓度参数; 越小越不均匀 (按数据集类别数划分)
-  dataset: "CIFAR10"                # 数据集名称 (见上方配套表)
-  model: "AlexCifarNet"             # 模型名称 (见上方配套表)
+  dataset: "CIFAR100"                # 数据集名称 (见上方配套表)
+  model: "ResNet18"             # 模型名称 (见上方配套表)
   i_seed: 1114                      # 全局随机种子
   num_round: 80000                    # 每客户端最少要完成的通信轮数 (快设备会跑更多轮, 直至最慢设备达到此值)
-  deadline_hours: 30               # 仿真截止时限 (真实运行小时数), 超过则强制停止并保存结果; 0=不限
+  deadline_hours: 24               # 仿真截止时限 (真实运行小时数), 超过则强制停止并保存结果; 0=不限
   sim_time_limit: 0                # 仿真时间上限 (虚拟秒), 事件时间超过则停止并保存结果; 0=不限 (由 num_round 主导)
   res_root: "results"               # 结果保存根目录
   connected_matrix_density: 0.2     # 拓扑连接密度 (0-1, 仅 random/spectral_gap)
-  record_train_finish_interval: 5    # 每 N 次 TRAIN_FINISH 触发一次指标采集 (1=每次都采集)
+  record_train_finish_interval: 2    # 每 N 次 TRAIN_FINISH 触发一次指标采集 (1=每次都采集)
   device: "cuda:0"                     # 计算设备 (全局唯一): cpu/cuda/cuda:0
   data_dir: "/mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/Code11/data"               # 数据根目录 (相对路径相对 experiment 目录解析; 服务器可改为绝对路径如 /home/user/data)
 
@@ -54,10 +59,25 @@ system:
 
 # --- 客户端训练 ---
 client:
-  lr: 0.01                          # 学习率
+  lr: 0.1                          # 学习率
   batch_size: 128                   # 本地训练 batch 大小
   num_local_epoch: 5                # 本地训练 epoch 数 (控制计算量)
   momentum: 0.9                     # SGD 动量
+
+  # 权重衰减 (SGD weight_decay). 默认 0 = 保持历史行为 (既有实验可比).
+  # 强烈建议 CIFAR100/TinyImageNet 等多类 Non-IID 实验设为 0.0005 (主流 FL 论文
+  # 标准值): 实测无权重衰减时, 客户端本地训练损失可降至 ~0 (完全记忆本地
+  # ~5000 张图) 而测试精度停滞在 0.2x, 是 CIFAR100 精度异常偏低的主因之一.
+  weight_decay: 0.0
+
+  # 学习率调度 (按通信轮次 k 衰减, 对抗后期过拟合/震荡):
+  #   "none"   : 恒定 lr (默认, 保持历史行为)
+  #   "step"   : 越过 lr_decay_milestones (相对 num_round 的比例) 时 ×lr_decay_gamma
+  #   "cosine" : lr(k) = lr × 0.5 × (1 + cos(π·k/num_round))
+  # 与 DSpodFL/DFedSAM 自带调度同时开启时后者优先.
+  lr_schedule: "none"
+  lr_decay_gamma: 0.1               # step 调度衰减因子
+  lr_decay_milestones: [0.5, 0.75]  # step 调度里程碑 (相对 num_round 比例)
 
   # DFedAvg 聚合权重类型
   #   "total": 使用客户端训练集总大小 N (默认, 原 DFedAvg)

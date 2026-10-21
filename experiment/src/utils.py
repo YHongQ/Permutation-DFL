@@ -13,6 +13,7 @@ def assign_dataset(dataset_name: str):
         28×28×1 (26类):  EMNIST (letters, 标签已重映射)  -> LeNet
         32×32×3 (10类):  CIFAR10, SVHN                  -> AlexCifarNet/CNN/ResNet/VGG
         32×32×3 (100类): CIFAR100                       -> AlexCifarNet(100)/ResNet/VGG
+        64×64×3 (200类): TinyImageNet                   -> ResNet(标准ImageNet stem)/VGG_bn
     """
     table = {
         "MNIST": (10, 28, 1),
@@ -22,6 +23,7 @@ def assign_dataset(dataset_name: str):
         "CIFAR10": (10, 32, 3),
         "CIFAR100": (100, 32, 3),
         "SVHN": (10, 32, 3),
+        "TinyImageNet": (200, 64, 3),   # train 100k / val 10k (作测试集) / test 10k (无标签, 不用)
     }
     if dataset_name not in table:
         raise ValueError(f"Unsupported dataset: {dataset_name}")

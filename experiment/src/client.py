@@ -103,15 +103,22 @@ class AsyncDFLClient:
         # 默认 0 / "none" 保持历史行为, 保证既有实验可比.
         self._weight_decay = float(client_cfg.get("weight_decay", 0.0) or 0.0)
         self._lr_schedule = str(client_cfg.get("lr_schedule", "none")).lower()
-        if self._lr_schedule not in ("none", "step", "cosine"):
+        if self._lr_schedule not in ("none", "step", "cosine", "exponential"):
             raise ValueError(
-                f"client.lr_schedule 仅支持 none/step/cosine, 实际: {self._lr_schedule}")
+                f"client.lr_schedule 仅支持 none/step/cosine/exponential, "
+                f"实际: {self._lr_schedule}")
         self._lr_decay_gamma = float(client_cfg.get("lr_decay_gamma", 0.1))
         # step 调度里程碑 (相对 num_round 的比例列表, 如 [0.5, 0.75])
         self._lr_decay_milestones = [float(m) for m in
                                      client_cfg.get("lr_decay_milestones", [0.5, 0.75])]
-        # cosine 调度周期 (总轮次, 取 system.num_round)
+        # exponential 调度: lr(k) = lr × base^(k / step_rounds)
+        self._lr_decay_exp_base = float(client_cfg.get("lr_decay_exp_base", 0.95))
+        # step_rounds=0 时按 num_round/10 推导 (整程衰减 base^10 倍)
+        self._lr_decay_step_rounds = int(client_cfg.get("lr_decay_step_rounds", 0) or 0)
+        # cosine/exponential 调度周期 (总轮次, 取 system.num_round)
         self._num_round_total = int(config.get("system", {}).get("num_round", 0) or 0)
+        # 生效调度日志只打印一次 (避免每轮刷屏)
+        self._lr_schedule_logged = False
 
         # 通信量统计
         self._total_bytes_sent = 0  # 累计发送字节数
@@ -983,12 +990,21 @@ class AsyncDFLClient:
 
     # ---------- 训练 ----------
     def _apply_lr_schedule(self):
-        """按通信轮次应用学习率调度 (step / cosine).
+        """按通信轮次应用学习率调度 (step / cosine / exponential).
 
-        step:   越过里程碑 (相对 num_round 的比例) 时乘以 gamma
-        cosine: lr(k) = lr × 0.5 × (1 + cos(π·k/T)), T = num_round
+        step:        越过里程碑 (相对 num_round 的比例) 时乘以 gamma
+        cosine:      lr(k) = lr × 0.5 × (1 + cos(π·k/T)), T = num_round
+        exponential: lr(k) = lr × base^(k / step_rounds),
+                     base=lr_decay_exp_base, step_rounds=lr_decay_step_rounds
+                     (0 时按 num_round/10 推导, 整程衰减 base^10 倍)
+
         轮次 k 取客户端自身 communication_round (异步 DFL 下各客户端略有参差).
-        与 DSpodFL/DFedSAM 自带调度同时开启时, 后者优先 (各自语义独立).
+
+        优先级策略 (与 DSpodFL/DFedSAM 原生调度的关系, 杜绝静默覆盖):
+          - lr_schedule == "none" (默认): 本方法不生效, 算法原生调度
+            (DSpodFL constant/inverse, DFedSAM inverse) 行为与改造前一致;
+          - lr_schedule 显式设置: 本方法为最终生效者 — 在 train() 中
+            原生调度之后、训练之前统一应用, 并打印一次生效日志.
         """
         if self._optimizer is None:
             return
@@ -1002,10 +1018,31 @@ class AsyncDFLClient:
         elif self._lr_schedule == "cosine":
             T = self._num_round_total if self._num_round_total > 0 else max(k + 1, 1)
             new_lr = self._lr * 0.5 * (1.0 + float(np.cos(np.pi * min(k, T) / T)))
+        elif self._lr_schedule == "exponential":
+            step_rounds = self._lr_decay_step_rounds
+            if step_rounds <= 0:
+                step_rounds = max(self._num_round_total // 10, 1)
+            new_lr = self._lr * (self._lr_decay_exp_base ** (k / step_rounds))
         else:
             return
         for param_group in self._optimizer.param_groups:
             param_group["lr"] = new_lr
+
+        # 生效调度日志 (仅一次): 说明当前生效调度及被覆盖的算法原生调度
+        if not self._lr_schedule_logged:
+            self._lr_schedule_logged = True
+            overridden = []
+            if self._dspodfl_enabled:
+                dspodfl_sched = (self._dspodfl_cfg.get("lr_schedule", "constant")
+                                 if self._dspodfl_cfg else "constant")
+                overridden.append(f"DSpodFL({dspodfl_sched})")
+            if (self._sam_enabled and self._sam_cfg
+                    and self._sam_cfg.get("lr_schedule", "constant") == "inverse"):
+                overridden.append("DFedSAM(inverse)")
+            msg = f"[LR] 生效调度: {self._lr_schedule} (client.lr_schedule)"
+            if overridden:
+                msg += f" | 已覆盖算法原生调度: {', '.join(overridden)}"
+            self.logger.info(msg, extra={"tag": "LR调度"})
 
     def train(self, test_mode: bool = False, return_gradient: bool = False):
         """本地训练 (支持 DSpodFL 偶发性计算).
@@ -1086,14 +1123,15 @@ class AsyncDFLClient:
             self._optimizer = torch.optim.SGD(
                 self._model.parameters(), lr=self._lr, momentum=self._momentum,
                 weight_decay=self._weight_decay)
-        # 学习率调度 (按通信轮次 k 衰减, 对抗后期过拟合/震荡).
-        # 注意: 异步 DFL 下各客户端轮次略有参差, 调度按各自 communication_round 执行.
-        elif self._lr_schedule != "none":
-            self._apply_lr_schedule()
         # DSpodFL: 应用当前学习率 α(k) (修复 inverse 调度死代码; constant 模式
         # 下 α(k)=lr, 与 DFedAvg 完全一致)
         if self._dspodfl_enabled:
             self._apply_dspodfl_lr()
+        # 通用学习率调度 (client.lr_schedule): 显式设置时在算法原生调度之后、
+        # 训练之前统一应用, 保证训练使用的就是最终生效值 (见 _apply_lr_schedule
+        # 优先级策略; lr_schedule="none" 时完全不应用, 原生调度行为不变).
+        if self._lr_schedule != "none":
+            self._apply_lr_schedule()
         loss_fn = nn.CrossEntropyLoss()
         epoch_losses = []
 
@@ -1205,8 +1243,10 @@ class AsyncDFLClient:
         #  算法每轮都训练, 该计数器不被使用, 日程仍取通信轮次.)
         self._local_train_rounds += 1
 
-        # DFedSAM: 学习率调度 (逆时间递减)
-        if self._sam_enabled and self._sam_cfg:
+        # DFedSAM: 学习率调度 (逆时间递减).
+        # 注意: client.lr_schedule 显式设置时通用调度优先 (在训练前已应用),
+        # 此处不再覆盖, 避免两种调度静默冲突 (见 _apply_lr_schedule 优先级策略).
+        if self._sam_enabled and self._sam_cfg and self._lr_schedule == "none":
             schedule = self._sam_cfg.get("lr_schedule", "constant")
             if schedule == "inverse":
                 beta = self._sam_cfg.get("lr_beta", 0.5)

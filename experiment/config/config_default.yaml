@@ -28,9 +28,15 @@
 #   数据就绪状态: CIFAR10/CIFAR100/EMNIST/FashionMNIST/QMNIST/SVHN/TinyImageNet
 #                均已就位于 system.data_dir (CIFAR100 首次运行自动解包 tar.gz,
 #                QMNIST 自动从 zip 准备, TinyImageNet 自动从 zip 解包).
-#   注: CIFAR10/CIFAR100/TinyImageNet 带 RandomCrop+Flip 训练增强 (与主流论文
-#       一致); 其余数据集为 ToTensor+标准化 (无增强). CelebA/IMAGENET 暂不支持
-#       (数据未就绪).
+#   注: 预处理与 past_code 对齐情况 —
+#       CIFAR10/FashionMNIST 等: 保持框架现有设置 (CIFAR10 带 RandomCrop+Flip,
+#         保护既有 CIFAR10 基线可比性);
+#       CIFAR100: 对齐 past_code (ToTensor + Normalize(0.5,0.5), 无增强);
+#       TinyImageNet: 语义对齐 past_code (ColorJitter+Flip+Rotation 训练增强,
+#         无 Normalize; 测试侧去除 ColorJitter 保证评估确定可复现).
+#       注意: CIFAR100/TinyImageNet 对齐后与此前用标准统计量+增强跑的实验
+#       (如 CIFAR100 0.31@140轮) 不可比, 这是与过去代码对齐的有意行为.
+#       CelebA/IMAGENET 暂不支持 (数据未就绪).
 system:
   num_client: 10                    # 客户端数量
   num_local_class: -1               # 每客户端本地类别数, -1=全部类别
@@ -70,14 +76,22 @@ client:
   # ~5000 张图) 而测试精度停滞在 0.2x, 是 CIFAR100 精度异常偏低的主因之一.
   weight_decay: 0.0
 
-  # 学习率调度 (按通信轮次 k 衰减, 对抗后期过拟合/震荡):
-  #   "none"   : 恒定 lr (默认, 保持历史行为)
-  #   "step"   : 越过 lr_decay_milestones (相对 num_round 的比例) 时 ×lr_decay_gamma
-  #   "cosine" : lr(k) = lr × 0.5 × (1 + cos(π·k/num_round))
-  # 与 DSpodFL/DFedSAM 自带调度同时开启时后者优先.
+  # 学习率调度 (按通信轮次 k 衰减, 对抗后期过拟合/震荡; 默认 none=保持历史行为):
+  #   "none"        : 恒定 lr; 算法原生调度 (DSpodFL constant/inverse,
+  #                   DFedSAM inverse) 完全生效, 行为与改造前一致 (向后兼容)
+  #   "step"        : 越过 lr_decay_milestones (相对 num_round 的比例) 时 ×lr_decay_gamma
+  #   "cosine"      : lr(k) = lr × 0.5 × (1 + cos(π·k/num_round))
+  #   "exponential" : lr(k) = lr × lr_decay_exp_base^(k / lr_decay_step_rounds)
+  #                   (lr_decay_step_rounds=0 时按 num_round/10 推导)
+  # 优先级策略: lr_schedule 显式设置 (非 none) 时为最终生效调度, 在训练前统一
+  #   应用并打印一次生效日志 (如 "[LR] 生效调度: cosine | 已覆盖 DSpodFL(...)");
+  #   设为 none 时算法原生调度行为完全不变. 异步 DFL 下各客户端轮次略有参差,
+  #   调度按各自 communication_round 执行.
   lr_schedule: "none"
   lr_decay_gamma: 0.1               # step 调度衰减因子
   lr_decay_milestones: [0.5, 0.75]  # step 调度里程碑 (相对 num_round 比例)
+  lr_decay_exp_base: 0.95           # exponential 调度底数 (每 step_rounds 轮 ×base)
+  lr_decay_step_rounds: 0           # exponential 步长 (轮); 0=num_round/10
 
   # DFedAvg 聚合权重类型
   #   "total": 使用客户端训练集总大小 N (默认, 原 DFedAvg)

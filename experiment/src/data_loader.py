@@ -213,15 +213,15 @@ def _load_qmnist(data_dir: str, transform_train, transform_test):
 
 
 # 各数据集的标准化参数 (标准统计量; 参考 past_code 并修正其 SVHN 单通道问题)
+# 注: CIFAR100 与 TinyImageNet 不在此表 — 二者按用户决策对齐 past_code
+#     (CIFAR100: Normalize(0.5,0.5) 无增强; TinyImageNet: 无 Normalize),
+#     不再使用数据集统计量, 详见各自 loader 分支注释.
 _NORM_STATS = {
     "MNIST": ((0.1307,), (0.3081,)),
     "FashionMNIST": ((0.2860,), (0.3530,)),
     "EMNIST": ((0.1307,), (0.3081,)),      # letters 近似采用 MNIST 统计
     "QMNIST": ((0.1307,), (0.3081,)),
-    "CIFAR100": ((0.5071, 0.4865, 0.4409), (0.2673, 0.2565, 0.2761)),
     "SVHN": ((0.4377, 0.4438, 0.4728), (0.1980, 0.2010, 0.1970)),
-    # Tiny ImageNet: 采用 ImageNet 统计量 (Tiny ImageNet 论文通用做法)
-    "TinyImageNet": ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
 }
 
 
@@ -313,10 +313,18 @@ def _prepare_tiny_imagenet(data_dir: str) -> str:
 def load_tiny_imagenet(data_dir: str, download: bool = True):
     """加载 Tiny ImageNet 200, 返回 (trainset, testset).
 
-    - trainset: train split (100,000 张, ImageFolder 结构, 带标准增强)
+    - trainset: train split (100,000 张, ImageFolder 结构)
     - testset:  val split (10,000 张, 由 val_annotations.txt 提供标签)
-    增强 (Tiny ImageNet 论文标准): RandomCrop(64, padding=8) + RandomHorizontalFlip;
-    归一化: ImageNet 统计量.
+
+    预处理语义对齐 past_code (past_code/utils.py::load_data 的 IMAGENET 分支):
+      - train: ColorJitter(hue=.05, saturation=.05) + RandomHorizontalFlip
+               + RandomRotation(20, BILINEAR) + ToTensor, **无 Normalize**
+               (与过去代码逐项一致, 保持训练分布可比);
+      - test:  仅 ToTensor (去掉过去代码的 ColorJitter — 随机增强会使测试
+               评估非确定、不可复现, 属于有意修正的明显 bug);
+      - val 标签: val_annotations.txt 解析 (修正过去代码对平铺 val 目录使用
+               ImageFolder 导致标签全为 0 的 bug);
+      - 灰度图统一转 RGB (数据本身属性, 保证 batch 通道一致).
     """
     root = _prepare_tiny_imagenet(data_dir)
 
@@ -328,22 +336,23 @@ def load_tiny_imagenet(data_dir: str, download: bool = True):
     if len(wnid_to_idx) != 200:
         raise ValueError(f"wnids.txt 应含 200 个类别, 实际 {len(wnid_to_idx)}")
 
-    # 少数灰度图统一转 3 通道 (ImageFolder 的 transform 输入为 PIL 图像)
+    # 少数灰度图统一转 3 通道 (须在 PIL 增强之前, 且 ColorJitter 等要求 RGB)
     to_rgb = transforms.Lambda(lambda img: img.convert("RGB"))
 
+    # 训练增强: 与 past_code IMAGENET 分支逐项一致 (无 Normalize).
+    # 注: past_code 写作 resample=PIL.Image.BILINEAR (旧 torchvision API),
+    #     现版本参数名为 interpolation, 取值等价 (InterpolationMode.BILINEAR).
     transform_train = transforms.Compose([
         to_rgb,
-        transforms.RandomCrop(64, padding=8),
+        transforms.ColorJitter(hue=.05, saturation=.05),
         transforms.RandomHorizontalFlip(),
+        transforms.RandomRotation(20, interpolation=transforms.InterpolationMode.BILINEAR),
         transforms.ToTensor(),
-        transforms.Normalize(mean=_NORM_STATS["TinyImageNet"][0],
-                             std=_NORM_STATS["TinyImageNet"][1]),
     ])
+    # 测试: 仅 ToTensor — 确定性评估 (过去代码的 ColorJitter 属 bug, 已去除)
     transform_test = transforms.Compose([
         to_rgb,
         transforms.ToTensor(),
-        transforms.Normalize(mean=_NORM_STATS["TinyImageNet"][0],
-                             std=_NORM_STATS["TinyImageNet"][1]),
     ])
 
     trainset = torchvision.datasets.ImageFolder(
@@ -384,24 +393,19 @@ def load_data(dataset_name: str, data_dir: str, download: bool = False):
 
     if name == "CIFAR100":
         _prepare_cifar100(data_dir)
-        # 训练增强与 CIFAR10 保持一致 (RandomCrop+Flip); ResNet 等大容量模型
-        # 在无增强下容易对本地 Non-IID 子集过拟合, 增强对收敛质量至关重要
-        transform_train = transforms.Compose([
-            transforms.RandomHorizontalFlip(),
-            transforms.RandomCrop(32, padding=4),
+        # 预处理对齐 past_code (past_code/utils.py::load_data CIFAR100 分支):
+        #   ToTensor + Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]), 无数据增强.
+        # 目的: 与过去代码的实验结果保持可比 (CIFAR100 效果差异疑与此相关).
+        # 注意: 此前框架使用标准统计量 + RandomCrop/Flip, 两类设置互不可比 —
+        #       这是与过去代码对齐的有意行为, 重跑基线时请注意.
+        transform = transforms.Compose([
             transforms.ToTensor(),
-            transforms.Normalize(mean=[0.5071, 0.4865, 0.4409],
-                                 std=[0.2673, 0.2565, 0.2761]),
-        ])
-        transform_test = transforms.Compose([
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.5071, 0.4865, 0.4409],
-                                 std=[0.2673, 0.2565, 0.2761]),
+            transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
         ])
         trainset = _CIFAR100NoIntegrityCheck(
-            root=data_dir, train=True, download=False, transform=transform_train)
+            root=data_dir, train=True, download=False, transform=transform)
         testset = _CIFAR100NoIntegrityCheck(
-            root=data_dir, train=False, download=False, transform=transform_test)
+            root=data_dir, train=False, download=False, transform=transform)
         trainset.targets = torch.Tensor(trainset.targets)
         testset.targets = torch.Tensor(testset.targets)
         return trainset, testset

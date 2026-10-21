@@ -54,16 +54,33 @@ pkill -f run_experiment.py
 |---|---|---|---|
 | `--num-client` | int | `system.num_client` | `--num-client 20` |
 | `--dataset` | str | `system.dataset` | `--dataset CIFAR100` |
-| `--model` | str | `system.model` | `--model AlexCifarNet` |
+| `--model` | str | `system.model` | `--model ResNet8` |
 | `--i-seed` | int | `system.i_seed` | `--i-seed 777` |
 | `--non-iid-alpha` | float | `system.non_iid_alpha` | `--non-iid-alpha 0.3` |
 | `--record-train-finish-interval` | int | `system.record_train_finish_interval` | `--record-train-finish-interval 5` |
 | `--method-name` | none/pan/subset | `method.name` | `--method-name pan` |
 | `--algorithm` | str | `algorithm` | `--algorithm dspodfl` |
+| `--lr` | float | `client.lr` | `--lr 0.05` |
+| `--batch-size` | int | `client.batch_size` | `--batch-size 64` |
+| `--num-local-epoch` | int | `client.num_local_epoch` | `--num-local-epoch 2` |
+| `--num-round` | int | `system.num_round` | `--num-round 500` |
 
 - 连字符与下划线写法等价（`--num-client` = `--num_client`）；
 - `--method-name` 仅接受 `none`/`pan`/`subset`，非法值直接报错退出；
-- `--method-name pan` 时模型自动切换为带位置编码的变体（如 `AlexCifarNet` → `AlexCifarNetPAN`），目录名随之体现。
+- `--method-name pan` 时模型自动切换为带位置编码的变体（如 `AlexCifarNet` → `AlexCifarNetPAN`），目录名随之体现；
+- `dsgd` 算法会强制 `num_local_epoch=1`（框架行为），需 E>1 时请用 `dfedavg`。
+
+## 4.5 常用实验组配置快捷脚本
+
+```bash
+# CIFAR-100 + ResNet8 (轻量骨干, 内置 E=2 + weight_decay=5e-4 + cosine 调度)
+python run_cifar100_resnet8.py
+# 追加覆盖:
+python run_cifar100_resnet8.py --num-round 500 --lr 0.05 --method-name subset
+
+# Tiny ImageNet + ResNet18
+python run_experiment.py --config config/config_tinyimagenet_resnet18.yaml
+```
 
 ## 5. 注意事项
 

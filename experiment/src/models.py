@@ -6,6 +6,7 @@
   - AlexCifarNetPAN: 带位置感知神经元的位置编码版本 (CVPR 2022, FedPAN)
   - LeNet          : 28×28 灰度数据集 (MNIST/FashionMNIST/EMNIST/QMNIST)
   - CNN            : 32×32 通用 CNN (CIFAR/SVHN)
+  - ResNet8        : 轻量 ResNet (CIFAR 32×32×3, 8 个权重层, ~7 万参数)
   - ResNet18/34/50 : torchvision ResNet (weights=None, 离线可用)
   - VGG11/VGG11_bn : torchvision VGG (weights=None, 离线可用)
 
@@ -260,6 +261,107 @@ class CNN(nn.Module):
         return logits, x
 
 
+class _ResNet8BasicBlock(nn.Module):
+    """ResNet8 基础残差块: 两个 3×3 卷积 + BN, 恒等 shortcuts (尺寸变化时用 1×1 卷积对齐).
+
+    Args:
+        in_planes: 输入通道数
+        planes: 输出通道数
+        stride: 第一个卷积的步长 (2 表示该块负责下采样)
+    """
+
+    def __init__(self, in_planes: int, planes: int, stride: int = 1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_planes, planes, kernel_size=3, stride=stride,
+                               padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(planes)
+        self.conv2 = nn.Conv2d(planes, planes, kernel_size=3, stride=1,
+                               padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(planes)
+        self.relu = nn.ReLU(inplace=True)
+        # 恒等 shortcuts: 输入输出尺寸一致时直接相加, 否则用 1×1 卷积对齐
+        self.shortcut = nn.Sequential()
+        if stride != 1 or in_planes != planes:
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(in_planes, planes, kernel_size=1, stride=stride,
+                          bias=False),
+                nn.BatchNorm2d(planes),
+            )
+
+    def forward(self, x):
+        out = self.relu(self.bn1(self.conv1(x)))
+        out = self.bn2(self.conv2(out))
+        out = out + self.shortcut(x)
+        out = self.relu(out)
+        return out
+
+
+class ResNet8(nn.Module):
+    """ResNet8 for CIFAR (32×32×3, 类别数参数化, 默认 10; CIFAR100 用 100).
+
+    结构 (8 个权重层, FL 文献常用轻量骨干):
+        conv1: 3×3, 16 通道 (保留输入分辨率, 不用 ImageNet 7×7 stem)
+        stage1: BasicBlock(16->16, stride 1)   32×32
+        stage2: BasicBlock(16->32, stride 2)   16×16
+        stage3: BasicBlock(32->64, stride 2)   8×8
+        全局平均池化 -> fc(64 -> num_classes)
+    参数量约 7 万 (CIFAR10) / 6.9 万 (CIFAR100), 单样本前向约 6.4e7 FLOPs,
+    通信量极小 (~0.3MB), 适合作为异步 DFL 的轻量基线骨干.
+
+    注: 含 BatchNorm, 依赖 client.py 训练循环中"尾批 <2 样本则跳过"的保护
+    (BN 训练模式要求每通道 >1 个值).
+    """
+
+    supported_dims = {32}
+
+    def __init__(self, num_classes: int = 10):
+        super().__init__()
+        self.in_planes = 16
+        self.conv1 = nn.Conv2d(3, 16, kernel_size=3, stride=1, padding=1,
+                               bias=False)
+        self.bn1 = nn.BatchNorm2d(16)
+        self.relu = nn.ReLU(inplace=True)
+        self.layer1 = self._make_layer(16, num_blocks=1, stride=1)
+        self.layer2 = self._make_layer(32, num_blocks=1, stride=2)
+        self.layer3 = self._make_layer(64, num_blocks=1, stride=2)
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.fc = nn.Linear(64, num_classes)
+
+    def _make_layer(self, planes: int, num_blocks: int, stride: int):
+        """构建一个 stage (标准 ResNet 接口形式, ResNet8 每 stage 仅 1 个块)."""
+        strides = [stride] + [1] * (num_blocks - 1)
+        layers = []
+        for s in strides:
+            layers.append(_ResNet8BasicBlock(self.in_planes, planes, stride=s))
+            self.in_planes = planes
+        return nn.Sequential(*layers)
+
+    def forward(self, x):
+        out = self.relu(self.bn1(self.conv1(x)))
+        out = self.layer1(out)
+        out = self.layer2(out)
+        out = self.layer3(out)
+        out = self.avgpool(out)
+        feat = torch.flatten(out, 1)
+        logits = self.fc(feat)
+        return logits
+
+    def forward_with_features(self, x):
+        """返回 (logits, features): features 为全局平均池化后的 64 维向量.
+
+        与 AlexCifarNet/ResNet 系列保持同语义, 兼容 subset_constructor 的
+        PM 原型筛选路径.
+        """
+        out = self.relu(self.bn1(self.conv1(x)))
+        out = self.layer1(out)
+        out = self.layer2(out)
+        out = self.layer3(out)
+        out = self.avgpool(out)
+        feat = torch.flatten(out, 1)
+        logits = self.fc(feat)
+        return logits, feat
+
+
 _RESNET_FACTORY = {
     "ResNet18": tv_models.resnet18,
     "ResNet34": tv_models.resnet34,
@@ -389,6 +491,8 @@ def init_model(model_name: str, num_class: int, image_channel: int,
         model = LeNet(num_classes=num_class, in_channels=image_channel)
     elif model_name == "CNN":
         model = CNN(num_classes=num_class, in_channels=image_channel)
+    elif model_name == "ResNet8":
+        model = ResNet8(num_classes=num_class)
     elif model_name in _RESNET_FACTORY:
         model = generate_resnet(num_classes=num_class, in_channels=image_channel,
                                 model_name=model_name, image_dim=image_dim)

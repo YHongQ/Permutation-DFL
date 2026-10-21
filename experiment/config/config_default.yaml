@@ -21,7 +21,8 @@
 #   TinyImageNet      64×64×3           200      100000/10000          ResNet18 / ResNet50 / VGG_bn (标准ImageNet stem)
 #
 #   可用模型: AlexCifarNet(默认, 10/100类) / AlexCifarNetPAN(仅 AlexCifarNet)
-#             LeNet(28×28) / CNN(32×32) / ResNet18|34|50|101|152 / VGG11|11_bn|13|13_bn|16|16_bn|19|19_bn
+#             LeNet(28×28) / CNN(32×32) / ResNet8(轻量, 32×32) /
+#             ResNet18|34|50|101|152 / VGG11|11_bn|13|13_bn|16|16_bn|19|19_bn
 #   ResNet stem 自适应: 32×32 输入用 CIFAR stem (3×3/s1, He et al. 2016);
 #             64×64 输入 (TinyImageNet) 保留标准 ImageNet stem (7×7/s2+maxpool).
 #   不配套时会给出明确报错 (如 LeNet 配 32×32 数据集).
@@ -74,7 +75,7 @@ client:
   # 强烈建议 CIFAR100/TinyImageNet 等多类 Non-IID 实验设为 0.0005 (主流 FL 论文
   # 标准值): 实测无权重衰减时, 客户端本地训练损失可降至 ~0 (完全记忆本地
   # ~5000 张图) 而测试精度停滞在 0.2x, 是 CIFAR100 精度异常偏低的主因之一.
-  weight_decay: 0.0
+  weight_decay: 0.0005
 
   # 学习率调度 (按通信轮次 k 衰减, 对抗后期过拟合/震荡; 默认 none=保持历史行为):
   #   "none"        : 恒定 lr; 算法原生调度 (DSpodFL constant/inverse,
@@ -87,7 +88,7 @@ client:
   #   应用并打印一次生效日志 (如 "[LR] 生效调度: cosine | 已覆盖 DSpodFL(...)");
   #   设为 none 时算法原生调度行为完全不变. 异步 DFL 下各客户端轮次略有参差,
   #   调度按各自 communication_round 执行.
-  lr_schedule: "none"
+  lr_schedule: "cosine"
   lr_decay_gamma: 0.1               # step 调度衰减因子
   lr_decay_milestones: [0.5, 0.75]  # step 调度里程碑 (相对 num_round 比例)
   lr_decay_exp_base: 0.95           # exponential 调度底数 (每 step_rounds 轮 ×base)

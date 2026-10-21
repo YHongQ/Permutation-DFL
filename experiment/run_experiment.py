@@ -14,6 +14,10 @@
     --record-train-finish-interval N 每 N 次 TRAIN_FINISH 采集一次指标
     --method-name {none,pan,subset} 方法层 (method.name)
     --algorithm NAME                聚合算法 (algorithm)
+    --lr F                          学习率 (client.lr)
+    --batch-size N                  本地 batch 大小 (client.batch_size)
+    --num-local-epoch N             本地 epoch 数 (client.num_local_epoch)
+    --num-round N                   每客户端最少通信轮数 (system.num_round)
 
 示例:
     python run_experiment.py --config config/config_default.yaml \
@@ -78,6 +82,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help="方法层: none/pan/subset (覆盖 method.name)")
     parser.add_argument("--algorithm", type=str, default=None,
                         help="聚合算法: dfedavg/dfedsam/dspodfl/dsgd (覆盖 algorithm)")
+    # --- 训练超参数覆盖 (client 段与 system.num_round) ---
+    parser.add_argument("--lr", type=float, default=None,
+                        help="学习率 (覆盖 client.lr)")
+    parser.add_argument("--batch-size", "--batch_size", dest="batch_size",
+                        type=int, default=None,
+                        help="本地训练 batch 大小 (覆盖 client.batch_size)")
+    parser.add_argument("--num-local-epoch", "--num_local_epoch",
+                        dest="num_local_epoch", type=int, default=None,
+                        help="本地训练 epoch 数 (覆盖 client.num_local_epoch)")
+    parser.add_argument("--num-round", "--num_round", dest="num_round",
+                        type=int, default=None,
+                        help="每客户端最少通信轮数 (覆盖 system.num_round)")
     return parser
 
 
@@ -96,18 +112,28 @@ def apply_cli_overrides(config: dict, args: argparse.Namespace) -> list:
     """
     overridden = []
     system = config.setdefault("system", {})
+    client = config.setdefault("client", {})
 
-    def _set(key, value):
+    def _set_system(key, value):
         if value is not None:
             system[key] = value
             overridden.append(f"system.{key}")
 
-    _set("num_client", args.num_client)
-    _set("dataset", args.dataset)
-    _set("model", args.model)
-    _set("i_seed", args.i_seed)
-    _set("non_iid_alpha", args.non_iid_alpha)
-    _set("record_train_finish_interval", args.record_train_finish_interval)
+    def _set_client(key, value):
+        if value is not None:
+            client[key] = value
+            overridden.append(f"client.{key}")
+
+    _set_system("num_client", args.num_client)
+    _set_system("dataset", args.dataset)
+    _set_system("model", args.model)
+    _set_system("i_seed", args.i_seed)
+    _set_system("non_iid_alpha", args.non_iid_alpha)
+    _set_system("record_train_finish_interval", args.record_train_finish_interval)
+    _set_system("num_round", args.num_round)
+    _set_client("lr", args.lr)
+    _set_client("batch_size", args.batch_size)
+    _set_client("num_local_epoch", args.num_local_epoch)
 
     if args.method_name is not None:
         method_node = config.get("method")

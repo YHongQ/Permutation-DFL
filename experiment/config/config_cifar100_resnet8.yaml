@@ -1,0 +1,41 @@
+# CIFAR-100 + ResNet8 实验组配置 (深合并覆盖 config_default.yaml)
+#
+# ResNet8: 轻量 CIFAR 骨干 (3×3 conv1 保留分辨率 + 3 个 BasicBlock + GAP),
+#   仅 8.4 万参数 / 330KB, 单样本 fwd+bwd ≈ 2.25e8 FLOPs, 通信量极小,
+#   适合作为异步 DFL 的轻量基线骨干 (FL 文献常用设置).
+# 训练设置 (遵循客户端过拟合治理的既有结论):
+#   - num_local_epoch: 2 (降低本地漂移, 提升轮数吞吐)
+#   - weight_decay: 0.0005 (CIFAR 标准值, 抑制对本地 Non-IID 子集的记忆)
+#   - lr_schedule: cosine (按通信轮次衰减, 后期细化)
+#
+# 用法:
+#   python run_cifar100_resnet8.py
+# 或等价:
+#   python run_experiment.py --config config/config_cifar100_resnet8.yaml
+# 命令行可再覆盖任意参数 (优先级最高), 例如:
+#   ... --lr 0.05 --batch-size 64 --num-round 500 --method-name subset
+
+system:
+  dataset: "CIFAR100"
+  model: "ResNet8"
+  num_client: 10
+  num_round: 300                  # 现实目标 (24h deadline 内可完成或明确截止)
+  deadline_hours: 24
+  non_iid_alpha: 0.5
+  record_train_finish_interval: 2
+
+# 显式指定算法, 使配置自包含 (默认配置的 algorithm 可能变动;
+# 注意 dsgd 会强制 local_epoch=1, 本配置的 E=2 需配合 dfedavg 生效)
+algorithm: "dfedavg"
+
+client:
+  lr: 0.1                         # 轻量 ResNet 的 CIFAR 标准学习率
+  batch_size: 128
+  num_local_epoch: 2              # 关键: 降低本地漂移与过拟合
+  weight_decay: 0.0005            # 关键: CIFAR 标准正则化强度
+  lr_schedule: "cosine"           # 按通信轮次余弦衰减
+  lr_decay_gamma: 0.1
+  lr_decay_milestones: [0.5, 0.75]
+
+method:
+  name: "none"                    # 基线; 对比 subset 时改 "subset"

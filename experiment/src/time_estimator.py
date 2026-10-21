@@ -113,6 +113,9 @@ MODEL_FLOPS = {
     "LeNet": 2.3e6,
     # CNN (past_code, 32×32): 实测 fwd+bwd ≈ 9.1e8
     "CNN": 9.1e8,
+    # ResNet8 (轻量 CIFAR 骨干, 32×32): 实测 fwd ≈ 7.5e7, fwd+bwd ≈ 2.25e8
+    # (参数量仅 8.4 万, 通信量 ~0.3MB, 适合异步 DFL 轻量基线)
+    "ResNet8": 2.25e8,
     # torchvision ResNet 系列 (32×32 实测 fwd+bwd)
     "ResNet18": 2.2e8,
     "ResNet34": 4.5e8,

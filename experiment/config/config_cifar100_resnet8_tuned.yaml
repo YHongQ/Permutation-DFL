@@ -1,0 +1,45 @@
+# CIFAR-100 + ResNet8 调优实验组配置 (深合并覆盖 config_default.yaml)
+#
+# 目标: 在不改变数据划分 (Dirichlet α=0.5, 10 客户端, i_seed=414) 的前提下,
+#   通过纯参数调优使 ResNet8 收敛并达到约 0.5 测试准确率.
+# 设计依据 (历史实证结论):
+#   - num_local_epoch=2: E=5 曾导致客户端极端过拟合 (train loss->0.0000,
+#     test acc 停滞 0.25); E=2 为已验证"改进配置族"核心, 轮数吞吐 ×2.5;
+#   - weight_decay=5e-4: CIFAR 标准值, 对抗每客户端 ~5000 样本上的重复记忆;
+#   - lr=0.1 + cosine(T=num_round): ResNet8 含 BN/残差, 模型级实测 lr=0.1
+#     可正常学习 (注意 lr=0.1 对无 BN 的 AlexCifarNet 反而更差); 余弦退火
+#     保证 500 轮本地训练后期"固化"为收敛;
+#   - num_round=500: 事件墙钟约 6~12s, 500 轮×10 客户端≈5000 事件≈11~14h,
+#     在 24h deadline 内可完整走完 cosine.
+# 数据增强/标签平滑未启用 (需小改动 data_loader.py/client.py, 另见交接文档 §6);
+#   若收敛不理想按"增强开启 -> wd 1e-3 -> E=1"阶梯调整.
+#
+# 用法:
+#   python run_experiment.py --config config/config_cifar100_resnet8_tuned.yaml
+
+system:
+  dataset: "CIFAR100"
+  model: "ResNet8"
+  num_client: 10                    # 与历史 CIFAR-100 运行一致
+  num_round: 500                    # 24h 内可完整跑完 (cosine 的 T 与此绑定)
+  deadline_hours: 24
+  non_iid_alpha: 0.5                # 划分方式不变
+  i_seed: 414                       # 同种子 => 与历史运行同一份 Dirichlet 划分
+  record_train_finish_interval: 2
+  device: "cuda:0"
+
+# 显式指定算法, 使配置自包含 (dsgd 会强制 local_epoch=1)
+algorithm: "dfedavg"
+
+client:
+  lr: 0.1
+  batch_size: 128
+  num_local_epoch: 2                # 关键: 降低本地漂移与过拟合
+  momentum: 0.9
+  weight_decay: 0.0005              # 关键: 对抗本地子集记忆
+  lr_schedule: "cosine"             # 按通信轮次余弦退火至 0
+  lr_decay_gamma: 0.1               # (cosine 不使用, 占位)
+  lr_decay_milestones: [0.5, 0.75]
+
+method:
+  name: "none"

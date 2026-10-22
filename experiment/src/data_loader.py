@@ -393,19 +393,27 @@ def load_data(dataset_name: str, data_dir: str, download: bool = False):
 
     if name == "CIFAR100":
         _prepare_cifar100(data_dir)
-        # 预处理对齐 past_code (past_code/utils.py::load_data CIFAR100 分支):
-        #   ToTensor + Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]), 无数据增强.
-        # 目的: 与过去代码的实验结果保持可比 (CIFAR100 效果差异疑与此相关).
-        # 注意: 此前框架使用标准统计量 + RandomCrop/Flip, 两类设置互不可比 —
-        #       这是与过去代码对齐的有意行为, 重跑基线时请注意.
-        transform = transforms.Compose([
+        # 训练增强 (CIFAR 标准配方): RandomCrop(32, padding=4) + RandomHorizontalFlip;
+        # 归一化保持 past_code 对齐的 [0.5,0.5]/[0.5,0.5] (仅增加增强, 不改归一化).
+        # 背景: 此前为与 past_code 可比曾移除增强 (commit a2dcb6d); 实测 E=5 配置下
+        # 无增强会加剧客户端对本地 Non-IID 子集的记忆 (train loss->0 而 test 停滞),
+        # 故在冲击 0.5 目标准确率的调优实验中启用增强.
+        # 注意: 开启增强后与此前无增强的 CIFAR100 运行不可比 (有意行为).
+        transform_train = transforms.Compose([
+            transforms.RandomCrop(32, padding=4),
+            transforms.RandomHorizontalFlip(),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
+        ])
+        # 测试: 仅 ToTensor + Normalize (确定性评估, 无增强)
+        transform_test = transforms.Compose([
             transforms.ToTensor(),
             transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
         ])
         trainset = _CIFAR100NoIntegrityCheck(
-            root=data_dir, train=True, download=False, transform=transform)
+            root=data_dir, train=True, download=False, transform=transform_train)
         testset = _CIFAR100NoIntegrityCheck(
-            root=data_dir, train=False, download=False, transform=transform)
+            root=data_dir, train=False, download=False, transform=transform_test)
         trainset.targets = torch.Tensor(trainset.targets)
         testset.targets = torch.Tensor(testset.targets)
         return trainset, testset

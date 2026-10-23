@@ -74,8 +74,8 @@ def test_dimat_config_validation():
 def test_should_merge_scheduling():
     """调度三重门控: warmup / finetune / merge_every (单位=本地通信轮)."""
     N = 100
-    # merge_every=1, 无 warmup/finetune: 每轮合并
-    c = DIMATConfig.from_dict({})
+    # merge_every=1, warmup=0, finetune=0: 每轮合并
+    c = DIMATConfig.from_dict({"warmup_rounds": 0})
     assert all(c.should_merge(r, N) for r in range(N))
 
     # warmup=10, merge_every=3: [10, N) 中 3 的倍数
@@ -208,8 +208,9 @@ def test_probe_deterministic_and_cached():
     # 同一 merger 新实例同参数重建 → 一致 (可复现)
     merger2 = DimatMerger(DIMATConfig.from_dict({"probe_size": 32}), device)
     assert torch.equal(p1, merger2.get_probe(_fake_client(trainset=trainset)))
-    # 不同客户端 → 不同探针
-    p3 = merger.get_probe(_fake_client(client_id=7, trainset=trainset))
+    # 不同客户端有各自 merger (每客户端独立实例): 探针按 client_id 分化
+    merger_c7 = DimatMerger(DIMATConfig.from_dict({"probe_size": 32}), device)
+    p3 = merger_c7.get_probe(_fake_client(client_id=7, trainset=trainset))
     assert not torch.equal(p1, p3)
     # probe_shuffle=true: 每次重采 (仍确定于调用序列)
     merger_s = DimatMerger(DIMATConfig.from_dict({"probe_size": 32,
@@ -363,9 +364,24 @@ def _make_client(tmpdir, dimat_cfg, algorithm="dfedavg", model="ResNet8",
         init_seed=1114)
 
 
+class _ClientTmpDir:
+    """客户端临时目录: 关闭 logger 句柄后容忍清理失败 (Windows 句柄占用)."""
+
+    def __enter__(self):
+        import shutil
+        import tempfile as _tf
+        self._shutil = shutil
+        self.path = _tf.mkdtemp(prefix="dimat_test_")
+        return self.path
+
+    def __exit__(self, *exc):
+        self._shutil.rmtree(self.path, ignore_errors=True)
+        return False
+
+
 def test_client_dimat_assembly_and_gate():
     """set_dimat_config 装配 + dfed_avg 调度门控 (非合并轮早退 / 合并轮走信箱)."""
-    with tempfile.TemporaryDirectory() as tmpdir:
+    with _ClientTmpDir() as tmpdir:
         # warmup=10: 第 0 轮为非合并轮 → dfed_avg 直接跳过聚合
         client = _make_client(tmpdir, DIMATConfig.from_dict(
             {"warmup_rounds": 10, "merge_every": 1}).to_dict())
@@ -392,7 +408,7 @@ def test_client_dimat_assembly_and_gate():
 
 def test_client_dimat_gate_finetune():
     """收尾微调期门控: 最后 finetune_rounds 轮跳过聚合."""
-    with tempfile.TemporaryDirectory() as tmpdir:
+    with _ClientTmpDir() as tmpdir:
         cfg = DIMATConfig.from_dict({"finetune_rounds": 3, "merge_every": 1})
         client = _make_client(tmpdir, cfg.to_dict())
         client.set_dimat_config(client._dimat_cfg, enabled=True)

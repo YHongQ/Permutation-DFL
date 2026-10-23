@@ -44,6 +44,7 @@ class DimatMerger:
             sinkhorn_iters=cfg.sinkhorn_iters,
             sinkhorn_eps=cfg.sinkhorn_eps)
         self._probe_cache: Optional[torch.Tensor] = None
+        self._probe_draw = 0   # 重采模式抽签序号 (probe_shuffle=true 时每次合并递增)
 
     # ------------------------------------------------------------------
     # 探针
@@ -61,6 +62,11 @@ class DimatMerger:
             return self._probe_cache
 
         seed = int(getattr(client, "_i_seed", 0) or 0) + int(client._client_id)
+        if self.cfg.probe_shuffle:
+            # 重采模式: 每次调用递增抽签序号, 使跨轮探针有变化;
+            # 仍确定于调用序列 (同次序重跑结果一致)
+            seed = seed + self._probe_draw
+            self._probe_draw += 1
         n = self.cfg.probe_size
         trainset = getattr(client, "_trainset", None)
 

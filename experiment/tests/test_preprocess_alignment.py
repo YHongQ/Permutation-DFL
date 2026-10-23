@@ -125,22 +125,35 @@ def test_cifar100_exact_match():
 
 
 @_skip_if_no_data
-def test_cifar100_no_augmentation():
-    """CIFAR100: 无增强 -> train 同索引两次读取完全一致 (确定性)."""
+def test_cifar100_train_augmentation():
+    """CIFAR100: 自 df84a4c 起默认启用训练增强 (RandomCrop+Flip).
+
+    同索引两次读取应不同 (增强随机性生效); 归一化保持 [0.5,0.5].
+    注: 此前 (a2dcb6d 对齐 past_code 期间) 曾为无增强, 该状态已被
+    "默认启用增强" 的设计决策取代 — 见 commit df84a4c.
+    """
     trainset, _ = load_data("CIFAR100", DATA_DIR)
     a, _ = trainset[7]
     b, _ = trainset[7]
-    _assert_equal_tensors(a, b, "CIFAR100 无增强确定性")
+    assert not torch.equal(a, b), "CIFAR100 train 增强未生效 (两次读取相同)"
+    assert a.shape == (3, 32, 32)
 
 
 @_skip_if_no_data
 def test_cifar100_structure():
-    """结构: ToTensor -> Normalize(0.5,0.5), 无增强项."""
-    trainset, _ = load_data("CIFAR100", DATA_DIR)
+    """结构: RandomCrop -> RandomHorizontalFlip -> ToTensor -> Normalize(0.5,0.5)."""
+    trainset, testset = load_data("CIFAR100", DATA_DIR)
     types = _transform_types(trainset.transform)
-    assert types == ["ToTensor", "Normalize"], "结构异常: " + str(types)
-    norm = trainset.transform.transforms[1]
+    assert types == ["RandomCrop", "RandomHorizontalFlip", "ToTensor",
+                     "Normalize"], "train 结构异常: " + str(types)
+    norm = trainset.transform.transforms[-1]
     assert norm.mean == [0.5, 0.5, 0.5] and norm.std == [0.5, 0.5, 0.5]
+    # test 侧: 仅 ToTensor + Normalize (确定性评估, 无增强)
+    ttypes = _transform_types(testset.transform)
+    assert ttypes == ["ToTensor", "Normalize"], "test 结构异常: " + str(ttypes)
+    x1, _ = testset[7]
+    x2, _ = testset[7]
+    _assert_equal_tensors(x1, x2, "CIFAR100 test 确定性")
 
 
 # ---------- TinyImageNet train 对齐 ----------

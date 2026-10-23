@@ -191,3 +191,34 @@ def test_partition_matches_past_code_algorithm(tiny_data):
                 ref[cid, c] = counts[cid]
             start = end
     assert np.array_equal(dist, ref), "划分结果与 past_code 算法不一致"
+
+
+# ---------- 三 split 显式访问 (load_tiny_imagenet_splits) ----------
+
+def test_three_splits_loader(tiny_data):
+    """train/val/test 三 split: 100k/10k/10k(无标签), targets 属性齐全."""
+    from src.data_loader import load_tiny_imagenet_splits
+    trainset, valset, test_split = load_tiny_imagenet_splits(DATA_DIR)
+    assert len(trainset) == 100000
+    assert len(valset) == 10000
+    assert test_split["num_images"] == 10000
+    assert test_split["labeled"] is False
+    # targets 属性 (float Tensor, 与其他数据集一致)
+    assert trainset.targets.shape == (100000,)
+    assert valset.targets.shape == (10000,)
+    assert valset.targets.max() <= 199 and valset.targets.min() >= 0
+    # val 与框架契约的 testset 内容一致 (同标注解析)
+    _, testset = load_data("TinyImageNet", DATA_DIR)
+    assert torch.equal(valset.targets, testset.targets)
+
+
+def test_determinism_env_and_flag():
+    """复现性保障: carry 模块导入即设 CUBLAS 工作区; 配置项可关闭."""
+    import os
+    import src.carry  # noqa: F401  (模块顶层 setdefault)
+    assert os.environ.get("CUBLAS_WORKSPACE_CONFIG") == ":4096:8"
+    # 配置读取契约: experiment.deterministic 默认 true
+    import inspect
+    src_code = inspect.getsource(src.carry.AsyncDFLSimulator.__init__)
+    assert 'exp_cfg.get("deterministic", True)' in src_code
+    assert "cudnn.deterministic" in src_code

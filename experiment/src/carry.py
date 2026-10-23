@@ -14,6 +14,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import List, Dict, Any, Optional
 
+# cuBLAS 确定性工作区 (须在 CUDA 上下文创建前设置; setdefault 允许用户覆盖).
+# 与 torch.use_deterministic_algorithms 配合, 保证同 seed 训练逐比特可复现.
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
 import numpy as np
 import torch
 
@@ -80,6 +84,20 @@ class AsyncDFLSimulator:
         np.random.seed(self.seed)
         torch.manual_seed(self.seed)
         random.seed(self.seed)
+
+        # cuDNN/cuBLAS 确定性: 默认开启 (实验配置 experiment.deterministic,
+        # 默认 true). 否则 cuDNN 的原子加约减卷积反向为非确定算法, 同 seed
+        # 两次运行的训练轨迹会出现微小浮点差异并逐轮放大 (实测: 划分与仿真
+        # 时间一致, 但准确率/损失曲线偏离), 无法满足论文级可复现要求.
+        # 代价: 禁用少量非确定性算法, 卷积吞吐可能略降; 追求极限速度可置 false.
+        self._deterministic = bool(exp_cfg.get("deterministic", True))
+        if self._deterministic and self.device.type == "cuda":
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False   # 禁止自动选择不确定性算法
+            try:
+                torch.use_deterministic_algorithms(True, warn_only=True)
+            except Exception:
+                pass  # 旧版本 torch 无该 API 时静默跳过 (cudnn 设置已覆盖主要来源)
 
         # 数据
         data_dir = sys_cfg.get("data_dir", "../data")

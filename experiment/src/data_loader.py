@@ -274,6 +274,8 @@ class _TinyImageNetVal(torch.utils.data.Dataset):
                 self.samples.append(
                     (os.path.join(root, "val", "images", img_name),
                      wnid_to_idx[wnid]))
+        # labels 列表 (与 samples 同序): 便于上层构造 targets 张量
+        self.labels = [lbl for _, lbl in self.samples]
         self.transform = transform
 
     def __len__(self):
@@ -316,6 +318,11 @@ def load_tiny_imagenet(data_dir: str, download: bool = True):
     - trainset: train split (100,000 张, ImageFolder 结构)
     - testset:  val split (10,000 张, 由 val_annotations.txt 提供标签)
 
+    三个 split 的完整支持见 load_tiny_imagenet_splits (train/val/test);
+    本函数遵循框架统一契约 (trainset, testset): val 作测试集 (官方 test
+    split 无公开标签, 无法用于准确率评估, 故不使用 — 与 Tiny ImageNet 论文
+    及 past_code 的划分口径一致).
+
     预处理语义对齐 past_code (past_code/utils.py::load_data 的 IMAGENET 分支):
       - train: ColorJitter(hue=.05, saturation=.05) + RandomHorizontalFlip
                + RandomRotation(20, BILINEAR) + ToTensor, **无 Normalize**
@@ -325,6 +332,10 @@ def load_tiny_imagenet(data_dir: str, download: bool = True):
       - val 标签: val_annotations.txt 解析 (修正过去代码对平铺 val 目录使用
                ImageFolder 导致标签全为 0 的 bug);
       - 灰度图统一转 RGB (数据本身属性, 保证 batch 通道一致).
+
+    复现性: ImageFolder 的类别扫描与 _TinyImageNetVal 的标注读取均为
+    确定序 (sorted/文件序); 增强随机性由调用方种子经 torch 全局 RNG 驱动,
+    同 seed 同数据序 => 完全可复现.
     """
     root = _prepare_tiny_imagenet(data_dir)
 
@@ -366,10 +377,60 @@ def load_tiny_imagenet(data_dir: str, download: bool = True):
             "ImageFolder 类别映射与 wnids.txt 不一致, 请检查数据目录: "
             f"{img_folder_idx} vs {wnid_to_idx}")
 
-    # targets 转 float Tensor (兼容 dirichlet_partition 的 nonzero 匹配).
+    # targets 转 float Tensor (兼容 dirichlet_partition 的 nonzero 匹配),
+    # 与其他数据集 (CIFAR/SVHN/QMNIST) 保持一致的属性约定.
     # ImageFolder 的 targets 即类别索引, 且 class_to_idx 已校验与 wnid_to_idx 一致.
     trainset.targets = torch.Tensor(trainset.targets)
+    testset.targets = torch.Tensor(testset.labels)
     return trainset, testset
+
+
+def load_tiny_imagenet_splits(data_dir: str, download: bool = True):
+    """加载 Tiny ImageNet 200 的三个 split, 返回 (trainset, valset, test_split).
+
+    面向需要显式区分 验证/测试 的调用方 (框架内部统一使用
+    load_data -> load_tiny_imagenet 的 (train, val-as-test) 契约):
+
+      - trainset:  train split (100,000 张, 带标签, ImageFolder 结构);
+      - valset:    val split (10,000 张, 带标签, val_annotations.txt);
+      - test_split: dict, 官方 test split (10,000 张) 的描述信息 —
+                   {"root": 路径, "num_images": 张数, "labeled": False}.
+                   官方 test split 无公开标签, 不能用于准确率评估;
+                   若需测试集, 请用 valset (Tiny ImageNet 论文标准口径).
+
+    预处理与 load_tiny_imagenet 完全一致 (train 增强 / val 与 test 仅 ToTensor).
+    """
+    root = _prepare_tiny_imagenet(data_dir)
+
+    wnids_path = os.path.join(root, "wnids.txt")
+    with open(wnids_path, "r", encoding="utf-8") as f:
+        wnids = [w.strip() for w in f if w.strip()]
+    wnid_to_idx = {w: i for i, w in enumerate(sorted(wnids))}
+
+    to_rgb = transforms.Lambda(lambda img: img.convert("RGB"))
+    transform_train = transforms.Compose([
+        to_rgb,
+        transforms.ColorJitter(hue=.05, saturation=.05),
+        transforms.RandomHorizontalFlip(),
+        transforms.RandomRotation(20, interpolation=transforms.InterpolationMode.BILINEAR),
+        transforms.ToTensor(),
+    ])
+    transform_test = transforms.Compose([to_rgb, transforms.ToTensor()])
+
+    trainset = torchvision.datasets.ImageFolder(
+        root=os.path.join(root, "train"), transform=transform_train)
+    valset = _TinyImageNetVal(root, wnid_to_idx, transform=transform_test)
+    trainset.targets = torch.Tensor(trainset.targets)
+    valset.targets = torch.Tensor(valset.labels)
+
+    test_root = os.path.join(root, "test", "images")
+    if os.path.isdir(test_root):
+        num_test = len([n for n in os.listdir(test_root)
+                        if n.lower().endswith((".jpeg", ".jpg", ".png"))])
+    else:
+        num_test = 0
+    test_split = {"root": test_root, "num_images": num_test, "labeled": False}
+    return trainset, valset, test_split
 
 
 def load_data(dataset_name: str, data_dir: str, download: bool = False):

@@ -245,6 +245,36 @@ class AsyncDFLSimulator:
                 extra={"tag": "算法选择"},
             )
 
+        # DIMAT 去中心化迭代合并-训练 (可选, 与 PAN/子集构造互斥)
+        # 细节参数由 config/config_dimat.yaml 自动导入 (见 resolve_method),
+        # 此处只负责输出摘要并把配置随结果导出
+        self._dimat_enabled = bool(self.config.get("dimat", {}).get("enabled", False))
+        self._dimat_cfg = (self.config.get("dimat", {}).get("params")
+                           if self._dimat_enabled else None)
+        if self._dimat_enabled and self._dimat_cfg is not None:
+            from src.dimat import DIMATConfig
+            dimat_out = os.path.join(self.result_dir, "config_dimat.yaml")
+            DIMATConfig.from_dict(self._dimat_cfg).save_yaml(dimat_out)
+            self.carry_logger.info(
+                f"方法: DIMAT (去中心化迭代合并-训练) | "
+                f"宿主算法={self._algorithm} | "
+                f"merge_every={self._dimat_cfg.get('merge_every')} | "
+                f"warmup={self._dimat_cfg.get('warmup_rounds')}({self._dimat_cfg.get('warmup_mode')}) | "
+                f"finetune={self._dimat_cfg.get('finetune_rounds')} | "
+                f"align_target={self._dimat_cfg.get('align_target')} | "
+                f"probe={self._dimat_cfg.get('probe_size')} | "
+                f"bn_recalibrate={self._dimat_cfg.get('bn_recalibrate')} | "
+                f"配置已输出到 {dimat_out}",
+                extra={"tag": "算法选择"},
+            )
+            if self.config.get("analysis", {}).get("align", False):
+                self.carry_logger.warning(
+                    "method.name=\"dimat\" 与 analysis.align (BFS 训练中对齐) 同时开启: "
+                    "DIMAT 合并轮将跳过 BFS 对齐 (互斥, 见实现文档 FAQ Q1); "
+                    "如需 BFS 后对齐评估请单独运行.",
+                    extra={"tag": "算法选择"},
+                )
+
         # 客户端
         self._init_clients()
         level_dist = {lv: self._client_levels.count(lv) for lv in ["Low", "Medium", "High"]}
@@ -496,6 +526,11 @@ class AsyncDFLSimulator:
             # 此处调用不会重建模型, 仅用于补齐校验与日志)
             if self._pan_enabled and self._pan_cfg is not None:
                 client.set_pan_config(self._pan_cfg, enabled=True)
+
+            # DIMAT: 显式注入配置 (客户端初始化时已读取同一份参数;
+            # 此处调用不重建模型, 仅用于校验与日志, 合并器首次合并时惰性构建)
+            if self._dimat_enabled and self._dimat_cfg is not None:
+                client.set_dimat_config(self._dimat_cfg, enabled=True)
 
             if not self.test_mode:
                 name = Set_ClientName(i)
@@ -1034,6 +1069,8 @@ class AsyncDFLSimulator:
             "algorithm": self._algorithm,
             "pan_enabled": self._pan_enabled,
             "pan_cfg": self._pan_cfg if self._pan_enabled else None,
+            "dimat_enabled": self._dimat_enabled,
+            "dimat_cfg": self._dimat_cfg if self._dimat_enabled else None,
             "sam_cfg": self._sam_cfg if self._algorithm == "dfedsam" else None,
             "dspodfl_enabled": self._dspodfl_enabled,
             "dspodfl_cfg": self._dspodfl_cfg if self._dspodfl_enabled else None,

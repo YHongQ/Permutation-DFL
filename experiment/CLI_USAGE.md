@@ -66,8 +66,9 @@ pkill -f run_experiment.py
 | `--num-round` | int | `system.num_round` | `--num-round 500` |
 
 - 连字符与下划线写法等价（`--num-client` = `--num_client`）；
-- `--method-name` 仅接受 `none`/`pan`/`subset`/`dimat`/`tna`，非法值直接报错退出；`dimat`/`tna` 为预留枚举（实现文档见仓库根目录），尚未实现，启用时启动报错并提示，不会静默按基线运行；
+- `--method-name` 仅接受 `none`/`pan`/`subset`/`dimat`/`tna`，非法值直接报错退出；`tna` 为预留枚举（实现文档见仓库根目录），尚未实现，启用时启动报错并提示，不会静默按基线运行；
 - `--method-name pan` 时模型自动切换为带位置编码的变体（`AlexCifarNet`→`AlexCifarNetPAN`、`LeNet`→`LeNetPAN`、`ResNet8`→`ResNet8PAN`、`ResNet18/34/50/101/152`→对应 `*PAN`），目录名随之体现；无 PAN 变体的模型（CNN/MobileNetV2/VGG*）会明确报错；
+- `--method-name dimat` 时启用 DIMAT 去中心化迭代合并-训练（合并轮激活匹配对齐后加权平均，非合并轮跳过聚合），宿主算法仅 `dfedavg`/`dsgd`（其他算法启动报错）；超参默认取自 `config/config_dimat.yaml`（`warmup_rounds=20`、`merge_every=1`、`align_target=local`、`probe_size=256`），运行期生效值随结果输出 `config_dimat.yaml`；
 - PAN 超参默认取自 `config/config_pan.yaml`（`pe_op="mul"`、`pe_alpha=0.1`，与论文主实验对齐），位置编码不进 state_dict，通信量与基线一致；
 - `dsgd` 算法会强制 `num_local_epoch=1`（框架行为），需 E>1 时请用 `dfedavg`。
 

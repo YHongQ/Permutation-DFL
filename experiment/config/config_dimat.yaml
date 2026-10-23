@@ -1,0 +1,61 @@
+# ======================================================================
+# DIMAT (去中心化迭代合并-训练) 配置
+# ======================================================================
+# 本文件由程序默认加载, 主配置 config_default.yaml 中仅通过
+#   method.name: "dimat"
+# 控制是否启用, 细节参数全部在此文件中定义.
+# 实验结束时本配置 (运行期实际生效值) 会随结果输出到 result_dir/config_dimat.yaml.
+#
+# 来源: Saadati et al., "DIMAT: Decentralized Iterative Merging-And-Training
+#       for Deep Learning Models", CVPR 2024.
+#
+# 核心机制:
+#   周期性合并轮次上, 用激活匹配 (Git Re-Basin) 将邻域模型对齐到同一
+#   神经元排列锚点, 再按样本数加权合并:
+#     x_i ← Σ_j π_ij · P_j→anchor · x_j
+#   非合并轮次跳过聚合 (对应论文 Algorithm 1 的 else 分支).
+#
+# 宿主算法: 仅支持 algorithm: "dfedavg" / "dsgd" (resolve_method 校验).
+# 建议 experiment.shared_init: true (model merging 的前提, 论文设定).
+
+# --- 合并调度 (单位一律为客户端本地通信轮, 与 num_local_epoch 解耦) ---
+warmup_rounds: 20     # 预训练轮数: 前若干通信轮不置换
+warmup_mode: "none"   # 预训练期行为 (warmup_rounds > 0 时生效):
+                      #   "none"     : 纯本地训练, 不置换不聚合 (论文原始预训练)
+                      #   "aggregate": 本地训练 + DFedAvg 朴素加权聚合 (不置换对齐)
+merge_every: 1        # 置换对齐间隔: 每多少个通信轮执行一次对齐合并
+finetune_rounds: 0    # 收尾微调轮数 (论文有 final fine-tuning; 0=不启用)
+
+# --- 对齐目标 (锚点选择) ---
+# "local":  论文默认 —— 每个邻居对齐到本地模型 (本地为锚点).
+#           风险: 本地模型排列不佳时 (non-IID 偏斜), 邻域被差锚点拖入局部最优.
+# "random": 从 {本地模型 ∪ 有效邻居} 中随机选一个作为对齐锚点
+#           (i_seed + 本地轮次播种, 可复现), 其余模型全部对齐到该锚点.
+#           匹配计算量与 "local" 完全相同 (deg 次对齐), 且锚点随机轮换
+#           可跳出局部最优, 不依赖 BFS 等拓扑结构假设.
+align_target: "local"
+
+# --- 激活匹配 ---
+probe_size: 256       # 探针 batch 样本数 (激活提取用, 取本地训练集,
+                      # 确定性子集: 由 i_seed 播种, 首次合并时缓存复用)
+probe_shuffle: false  # 每次合并是否重采探针 (false=固定探针, 置换跨轮可比)
+
+# --- 合并权重 ---
+# 沿用 client.aggregation_weight 的样本数加权 (DFedAvg 语义, 即 Π 矩阵).
+# 本字段控制自身是否参与合并:
+self_in_merge: true   # true: x_i 含自项 π_ii·x_i (论文式 (3) 含自身邻域 Nb(i)∋i)
+
+# --- BN 处理 ---
+# 对齐器只置换 Conv/Linear 权重与 bias, BN running_mean/var 来自未对齐模型的
+# 直接平均, 存在轻微统计失配. 开启后合并完成时用本地探针做若干次前向,
+# 重估 BN 运行统计 (REPAIR 式轻量校准).
+bn_recalibrate: true
+bn_recalib_batches: 4   # 重校准前向批次数 (probe 复用, 不开新数据)
+
+# --- 对齐器数值参数 (等维走匈牙利, 以下参数仅异维 Sinkhorn 兜底用) ---
+sinkhorn_iters: 200
+sinkhorn_eps: 0.05
+
+# --- 日志 ---
+log:
+  verbose: true       # 输出合并事件/置换统计/BN 校准到日志

@@ -51,6 +51,20 @@ class AsyncDFLClient:
         self._pan_cfg: Optional[dict] = (
             pan_node.get("params") if self._pan_enabled else None)
 
+        # DIMAT 去中心化迭代合并-训练 (可选, 由 config 的 dimat 段自动注入;
+        # 通过 method.name: "dimat" 或 dimat.enabled: true 开启, 细节参数来自
+        # config/config_dimat.yaml; 宿主算法仅 dfedavg/dsgd, 见 resolve_method)
+        dimat_node = config.get("dimat") or {}
+        self._dimat_enabled = bool(dimat_node.get("enabled", False))
+        self._dimat_cfg: Optional[dict] = (
+            dimat_node.get("params") if self._dimat_enabled else None)
+        # 合并器与探针: 首次合并时惰性构建 (无状态, 断点恢复无需保存)
+        self._dimat_merger = None
+        self._dimat_merge_now = False   # 本轮是否执行置换对齐 (合并调度门控结果)
+        self._dimat_probe = None        # 合并轮探针 (BN 重校准传递用, 用后释放)
+        # 全局随机种子 (探针确定性与 random 锚点播种用; init_seed 缺省 0)
+        self._i_seed = int(init_seed if init_seed is not None else 0)
+
         # 独立 init_seed（DFL 标准设定: 各客户端初始权重不同）
         if init_seed is not None:
             prev_torch = torch.initial_seed()
@@ -480,6 +494,32 @@ class AsyncDFLClient:
             f"pe_alpha={self._pan_cfg.get('pe_alpha', 0.1)} | "
             f"pe_ratio={self._pan_cfg.get('pe_ratio', 1.0)}",
             extra={"tag": "PAN配置"},
+        )
+
+    def set_dimat_config(self, dimat_cfg: dict, enabled: bool):
+        """设置 DIMAT 配置 (可选, 由 config 的 dimat 段自动注入, carry 亦可显式调用).
+
+        DIMAT 作用于聚合算子层: 合并轮用激活匹配将邻域模型对齐到锚点排列
+        后再加权平均 (替代朴素平均), 非合并轮跳过聚合. 不改模型结构,
+        不增加任何通信字节; 对齐计算发生在聚合环节 (无状态, 可断点恢复).
+
+        Args:
+            dimat_cfg: DIMAT 超参 dict (见 src/dimat/config.py::DIMATConfig)
+            enabled: 是否启用
+        """
+        from src.dimat import DIMATConfig
+
+        self._dimat_enabled = enabled
+        self._dimat_cfg = dimat_cfg if enabled else None
+        if not enabled:
+            return
+
+        # 校验并透传 (无效配置在启动装配期即暴露, 不在训练中段失败)
+        cfg = DIMATConfig.from_dict(self._dimat_cfg)
+        self._dimat_cfg = cfg.to_dict()
+        self.logger.info(
+            f"DIMAT 已启用 | {cfg.describe()}",
+            extra={"tag": "DIMAT配置"},
         )
 
     # ---------- SAM Minimizer ----------
@@ -1333,6 +1373,11 @@ class AsyncDFLClient:
           - "total": 使用客户端训练集总大小 N (默认, 原 DFedAvg)
           - "subset": 使用本轮实际训练的子集样本数 D(t) (需子集构造开启, 否则等价于 total)
 
+        DIMAT (method.name="dimat", 可选): 合并调度门控按本地通信轮判定,
+        合并轮上先以激活匹配将邻域模型对齐到锚点排列再加权平均 (替代朴素
+        平均, 见 src/dimat/ 与 DIMAT_DFL_Implementation.md); 非合并轮
+        (warmup/finetune/间隔轮) 跳过聚合直接返回.
+
         Returns:
             valid_neighbors: 本轮参与聚合的有效邻居 NeighborInfo 列表
         """
@@ -1341,6 +1386,32 @@ class AsyncDFLClient:
             f"信箱状态: {self.mailbox.get_storage_summary()}",
             extra={"tag": "DFedAvg"},
         )
+
+        # ===== DIMAT 注入点 A: 合并调度门控 (文档 §3.1) =====
+        # 调度单位 = 客户端本地通信轮 (self._communication_round, 与
+        # num_local_epoch 解耦; TRAIN_START 时即当前轮索引, TRAIN_FINISH 后才递增):
+        #   warmup 期 (r < warmup_rounds): warmup_mode="none" 纯本地训练跳过聚合;
+        #       "aggregate" 走下方既有 DFedAvg 朴素聚合 (不置换);
+        #   收尾微调期 (r >= num_round - finetune_rounds): 跳过聚合;
+        #   非合并间隔轮 (r % merge_every != 0): 跳过聚合 (论文 else 分支);
+        #   否则: 执行置换对齐合并 (注入点 B 触发).
+        self._dimat_merge_now = False
+        self._dimat_probe = None
+        if self._dimat_enabled:
+            from src.dimat import DIMATConfig
+            _dcfg = DIMATConfig.from_dict(self._dimat_cfg)
+            self._dimat_merge_now = _dcfg.should_merge(
+                self._communication_round, self._num_round_total)
+            if not self._dimat_merge_now and \
+                    not _dcfg.should_aggregate_plain(self._communication_round):
+                self.logger.info(
+                    f"DIMAT 非合并轮 (local_round={self._communication_round}, "
+                    f"merge_every={_dcfg.merge_every}, warmup={_dcfg.warmup_rounds}), "
+                    f"跳过聚合",
+                    extra={"tag": "DIMAT"},
+                )
+                return []
+
         valid_neighbors = self.mailbox.get_valid_neighbor_info(self._start_time)
         if len(valid_neighbors) == 0:
             self.logger.info("无有效邻居模型, 仅用本地模型", extra={"tag": "DFedAvg"})
@@ -1396,7 +1467,10 @@ class AsyncDFLClient:
             total_samples = sum(data_sizes)
 
             # BFS 树置换对齐 (若启用): 非父邻居对齐到父节点最新缓存模型
-            if self._bfs_aligner is not None:
+            # (DIMAT 合并轮与其互斥: 二者均为训练中对齐方案, 见实现文档 FAQ Q1)
+            dimat_merge_models = None   # DIMAT 合并轮的模型序列 (None=走既有平均)
+            dimat_merge_sizes = None
+            if self._bfs_aligner is not None and not self._dimat_merge_now:
                 parent_id = self._bfs_aligner.get_parent_id(self._client_id)
                 if parent_id is not None:
                     for i, nb in enumerate(valid_neighbors):
@@ -1421,15 +1495,79 @@ class AsyncDFLClient:
                                 extra={"tag": "DFedAvg-Align"},
                             )
 
-            # 加权平均
-            agg_state = {}
-            for key in local_state.keys():
-                local_val = local_state[key].float().to(self._device)
-                agg = local_val * data_sizes[0]
-                for i, nb in enumerate(valid_neighbors):
-                    nb_val = neighbor_models_on_device[i].state_dict()[key].float().to(self._device)
-                    agg = agg + nb_val * data_sizes[i + 1]
-                agg_state[key] = agg / total_samples
+            # ===== DIMAT 注入点 B: 激活匹配对齐后加权合并 (文档 §5.1) =====
+            if self._dimat_enabled and self._dimat_merge_now:
+                if self._dimat_merger is None:
+                    from src.dimat import DIMATConfig, DimatMerger
+                    self._dimat_merger = DimatMerger(
+                        DIMATConfig.from_dict(self._dimat_cfg), self._device)
+                probe = self._dimat_merger.get_probe(self)
+                self._dimat_probe = probe
+                anchor_model, aligned_others, anchor_idx = \
+                    self._dimat_merger.align_for_merge(
+                        local_model=self._model,
+                        neighbor_models=neighbor_models_on_device,
+                        probe_input=probe,
+                        local_round=self._communication_round,
+                        i_seed=self._i_seed,
+                        logger=self.logger)
+
+                # 重组 (模型, 权重, 是否本地) 序列, 与 data_sizes 对齐:
+                #   "local" (anchor_idx=-1): [本地(锚)] + 对齐邻居(原序)
+                #   "random" 锚=邻居 k:      [锚邻居k] + 对齐其余邻居(原序)
+                #                            + 对齐本地(末位, align_for_merge 契约)
+                pairs = []
+                if anchor_idx == -1:
+                    pairs.append((anchor_model, data_sizes[0], True))
+                    for j in range(len(valid_neighbors)):
+                        pairs.append((aligned_others[j], data_sizes[j + 1], False))
+                else:
+                    k = anchor_idx
+                    pairs.append((anchor_model, data_sizes[k + 1], False))
+                    nb_ids = [j for j in range(len(valid_neighbors)) if j != k]
+                    for pos, j in enumerate(nb_ids):
+                        pairs.append((aligned_others[pos], data_sizes[j + 1], False))
+                    local_pos = len(nb_ids)
+                    if local_pos < len(aligned_others):
+                        pairs.append((aligned_others[local_pos], data_sizes[0], True))
+                # self_in_merge=false: 剔除本地自项 π_ii·x_i (文档 §4.2)
+                if not self._dimat_merger.cfg.self_in_merge:
+                    pairs = [p for p in pairs if not p[2]]
+                dimat_merge_models = [p[0] for p in pairs]
+                dimat_merge_sizes = [p[1] for p in pairs]
+                local_in = any(p[2] for p in pairs)
+                self.logger.info(
+                    f"DIMAT 合并 | local_round={self._communication_round} | "
+                    f"锚点={'本地' if anchor_idx == -1 else f'邻居{anchor_idx}'} | "
+                    f"参与模型={len(dimat_merge_models)} | "
+                    f"本地自项={'在列' if local_in else '剔除'}",
+                    extra={"tag": "DIMAT"},
+                )
+
+            # 加权平均 (DIMAT 合并轮走对齐后序列; 其余轮走既有逻辑, 字节级不变)
+            if dimat_merge_models is not None:
+                merge_total = float(sum(dimat_merge_sizes))
+                agg_state = {}
+                for key in local_state.keys():
+                    agg = None
+                    for m, w in zip(dimat_merge_models, dimat_merge_sizes):
+                        val = m.state_dict()[key].float().to(self._device)
+                        term = val * w
+                        agg = term if agg is None else agg + term
+                    agg_state[key] = agg / merge_total
+                # 释放对齐副本显存 (本地原模型由下方 old_model 统一释放)
+                for m in dimat_merge_models:
+                    m.cpu()
+                del dimat_merge_models, dimat_merge_sizes
+            else:
+                agg_state = {}
+                for key in local_state.keys():
+                    local_val = local_state[key].float().to(self._device)
+                    agg = local_val * data_sizes[0]
+                    for i, nb in enumerate(valid_neighbors):
+                        nb_val = neighbor_models_on_device[i].state_dict()[key].float().to(self._device)
+                        agg = agg + nb_val * data_sizes[i + 1]
+                    agg_state[key] = agg / total_samples
 
             # 释放 local_state (持有旧模型 GPU tensor 引用)
             del local_state
@@ -1440,6 +1578,13 @@ class AsyncDFLClient:
                                    pan_cfg=self._pan_cfg)
             agg_model.to(self._device)
             agg_model.load_state_dict(agg_state)
+
+            # ===== DIMAT 注入点 C: BN 运行统计重校准 (文档 §5.1 步骤 6) =====
+            # 对齐只置换 Conv/Linear 权重, BN running 统计来自未对齐模型的直接
+            # 平均; 用本地探针做若干次无梯度前向重估 (REPAIR 式轻量校准)
+            if self._dimat_enabled and self._dimat_merge_now and \
+                    self._dimat_merger is not None and self._dimat_probe is not None:
+                self._dimat_merger.recalibrate_bn(agg_model, self._dimat_probe)
 
             # 释放 agg_state (聚合中间结果, 已在 load_state_dict 后无用)
             del agg_state
@@ -1469,6 +1614,8 @@ class AsyncDFLClient:
             # 删除磁盘上的模型文件
             for nb in valid_neighbors:
                 nb.release_model()
+            # DIMAT: 释放本轮探针引用 (合并器内缓存按 probe_shuffle 策略保留)
+            self._dimat_probe = None
 
         self.logger.info(
             f"DFedAvg 完成 | 聚合 {len(valid_neighbors)} 个邻居 | 总样本 {total_samples}",

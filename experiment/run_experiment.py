@@ -48,7 +48,7 @@ def _method_name_arg(value: str) -> str:
             f"  - none  : 不使用增强方法\n"
             f"  - pan   : PAN 位置感知神经元\n"
             f"  - subset: 子集构造\n"
-            f"  - dimat : 训练期神经元对齐 (预留, 尚未实现)\n"
+            f"  - dimat : DIMAT 去中心化迭代合并-训练 (宿主算法仅 dfedavg/dsgd)\n"
             f"  - tna   : 固定神经元锚点 (预留, 尚未实现)"
         )
     return name
@@ -83,7 +83,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--method-name", "--method_name", dest="method_name",
                         type=_method_name_arg, default=None,
                         help="方法层: none/pan/subset/dimat/tna (覆盖 method.name; "
-                             "dimat/tna 为预留枚举, 尚未实现, 启用即报错)")
+                             "dimat 已实现, 宿主算法仅 dfedavg/dsgd; "
+                             "tna 为预留枚举, 启用即报错)")
     parser.add_argument("--algorithm", type=str, default=None,
                         help="聚合算法: dfedavg/dfedsam/dspodfl/dsgd (覆盖 algorithm)")
     # --- 训练超参数覆盖 (client 段与 system.num_round) ---
@@ -204,7 +205,7 @@ def main():
     print(f"轮数: {config['system']['num_round']}")
     print(f"聚合算法: {algorithm}")
     print(f"方法层: {method_name} (pan=位置感知神经元 / subset=子集构造 / "
-          f"none=不处理置换错位; dimat/tna 为预留枚举, 尚未实现)")
+          f"dimat=去中心化迭代合并-训练 / none=不处理置换错位; tna 为预留枚举)")
     print(f"测试模式: {config.get('experiment', {}).get('test_mode', False)}")
     print(f"结果目录: {result_dir}")
     print(f"{'='*60}\n")

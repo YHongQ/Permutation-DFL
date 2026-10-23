@@ -138,7 +138,9 @@ analysis:
 #             可用基础模型: AlexCifarNet / LeNet / MLP / ResNet8 /
 #             ResNet18|34|50|101|152 (无 PAN 变体的模型会明确报错)
 #   "subset": 子集构造 — 动态配比两阶段筛选, 参数全部在 config/config_subset.yaml 中
-#   "dimat" : 训练期神经元对齐 (预留枚举, 尚未实现; 启用时启动报错并提示实现文档)
+#   "dimat" : DIMAT 去中心化迭代合并-训练 (CVPR 2024) — 合并轮用激活匹配将邻域
+#             模型对齐到锚点排列后加权合并, 非合并轮跳过聚合; 参数全部在
+#             config/config_dimat.yaml 中; 宿主算法仅 dfedavg/dsgd
 #   "tna"   : 固定神经元锚点 (预留枚举, 尚未实现; 启用时启动报错并提示实现文档)
 # 解析规则 (详见 src/config_loader.py::resolve_method):
 #   1) method.name 取值合法即生效; dimat/tna 识别为合法枚举但启动时抛

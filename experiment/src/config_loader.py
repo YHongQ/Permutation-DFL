@@ -12,8 +12,8 @@ import yaml
 # "none"  : 不使用增强方法 (默认)
 # "pan"   : PAN 位置感知神经元 (CVPR 2022), 位置编码参数见 config/config_pan.yaml
 # "subset": 子集构造 (动态配比 + 两阶段筛选), 参数见 config/config_subset.yaml
-# "dimat" : 预留枚举 (训练期神经元对齐, 实现文档见仓库根目录
-#           DIMAT_DFL_Implementation.md), 尚未实现, 启动时明确报错
+# "dimat" : DIMAT 去中心化迭代合并-训练 (CVPR 2024), 激活匹配对齐合并,
+#           参数见 config/config_dimat.yaml; 宿主算法仅 dfedavg/dsgd
 # "tna"   : 预留枚举 (固定神经元锚点, 实现文档见仓库根目录
 #           TNA-PFN_DFL_Implementation.md), 尚未实现, 启动时明确报错
 # 扩展新方法: 在下方 UNIMPLEMENTED_METHOD_DOCS 之外的名字, 需新增
@@ -23,7 +23,6 @@ VALID_METHOD_NAMES = ("none", "pan", "subset", "dimat", "tna")
 # 已注册但尚未实现的方法 -> 实现文档路径提示 (启动时抛 NotImplementedError,
 # 避免静默退化为无增强的基线, 参见 resolve_method)
 UNIMPLEMENTED_METHOD_DOCS: dict = {
-    "dimat": "DIMAT_DFL_Implementation.md",
     "tna": "TNA-PFN_DFL_Implementation.md",
 }
 
@@ -76,29 +75,31 @@ def resolve_method(config: dict) -> str:
       1) 新写法 (推荐): method.name ∈ {none, pan, subset, dimat, tna},
           优先级最高; 与旧开关冲突时以 method.name 为准, 另一种方法被强制
           关闭并给出告警.
-      2) 旧写法: 只有 pan.enabled / subset_construct.enabled;
-          此时二者同时为 true 视为配置冲突, 直接抛 ValueError 并给出修正提示.
+      2) 旧写法: 只有 pan.enabled / subset_construct.enabled / dimat.enabled;
+          此时任意两个同时为 true 视为配置冲突, 直接抛 ValueError 并给出修正提示.
 
-    dimat / tna 为已注册但尚未实现的预留方法: 枚举合法、可被正确解析,
-    但启动时抛 NotImplementedError 并提示实现文档, 不会静默按 none 运行.
+    dimat / tna 说明:
+      - dimat 已完整实现 (去中心化迭代合并-训练, 见 src/dimat/ 与
+        DIMAT_DFL_Implementation.md); 宿主算法仅支持 dfedavg/dsgd.
+      - tna 为已注册但尚未实现的预留方法: 枚举合法、可被正确解析,
+        但启动时抛 NotImplementedError 并提示实现文档, 不会静默按 none 运行.
 
-    自动设置内容 (以 pan 为例):
-      - 校验 system.model 存在 PAN 变体 (无变体时明确报错, 不静默退化基线);
-      - 加载 config/config_pan.yaml (若未指定其他路径), 解析结果回填到
-        config["pan"]["params"], 供客户端与日志记录使用;
-      - 若 auto_switch_model=true, 自动把 system.model 映射为带位置编码的
-        模型变体 (如 AlexCifarNet -> AlexCifarNetPAN), 结果目录名随之体现.
+    自动设置内容 (以 pan/dimat 为例):
+      - pan: 校验 system.model 存在 PAN 变体 (无变体时明确报错, 不静默
+        退化基线); 加载 config/config_pan.yaml 回填 params; auto_switch_model
+        时把 system.model 映射为 PAN 变体 (结果目录名随之体现);
+      - dimat: 加载 config/config_dimat.yaml 回填 params + 宿主算法校验.
 
     Args:
         config: 合并后的配置 dict (会被就地修改)
 
     Returns:
-        解析后生效的方法名: "none" / "pan" / "subset"
+        解析后生效的方法名: "none" / "pan" / "subset" / "dimat"
 
     Raises:
-        ValueError: method.name 取值非法, 旧写法下两种方法同时开启,
-                    或 pan 模式下模型无 PAN 变体
-        NotImplementedError: method.name 为尚未实现的预留方法 (dimat/tna)
+        ValueError: method.name 取值非法, 旧写法下多种方法同时开启,
+                    pan 模式下模型无 PAN 变体, 或 dimat 宿主算法不支持
+        NotImplementedError: method.name 为尚未实现的预留方法 (tna)
     """
     method_node = config.get("method", {})
     if isinstance(method_node, str):  # 兼容 method: "pan" 简写
@@ -108,8 +109,10 @@ def resolve_method(config: dict) -> str:
 
     pan_cfg = config.get("pan", {}) or {}
     subset_cfg = config.get("subset_construct", {}) or {}
+    dimat_cfg_node = config.get("dimat", {}) or {}
     pan_enabled = _get_bool(pan_cfg, "enabled", False)
     subset_enabled = _get_bool(subset_cfg, "enabled", False)
+    dimat_enabled = _get_bool(dimat_cfg_node, "enabled", False)
 
     if explicit_name not in VALID_METHOD_NAMES:
         raise ValueError(
@@ -117,7 +120,7 @@ def resolve_method(config: dict) -> str:
             f"  - none  : 不使用增强方法 (默认)\n"
             f"  - pan   : PAN 位置感知神经元 (参数见 config/config_pan.yaml)\n"
             f"  - subset: 子集构造 (参数见 config/config_subset.yaml)\n"
-            f"  - dimat : 训练期神经元对齐 (预留, 尚未实现)\n"
+            f"  - dimat : DIMAT 去中心化迭代合并-训练 (参数见 config/config_dimat.yaml)\n"
             f"  - tna   : 固定神经元锚点 (预留, 尚未实现)"
         )
 
@@ -131,34 +134,35 @@ def resolve_method(config: dict) -> str:
         )
 
     if explicit_name == "none":
-        # 兼容模式: 由旧开关推断
-        if pan_enabled and subset_enabled:
+        # 兼容模式: 由旧开关推断 (三向互斥: 任意两个同开即报错)
+        legacy_on = [name for name, on in (("pan", pan_enabled),
+                                           ("subset", subset_enabled),
+                                           ("dimat", dimat_enabled)) if on]
+        if len(legacy_on) > 1:
             raise ValueError(
-                "PAN 与子集构造同时被开启 (pan.enabled=true 且 "
-                "subset_construct.enabled=true), 二者互斥.\n"
-                "  请二选一: \n"
-                "    使用 PAN   -> method:\n                     name: \"pan\""
-                "  (或 subset_construct.enabled: false)\n"
-                "    使用子集   -> method:\n                     name: \"subset\""
-                "  (或 pan.enabled: false)"
+                f"多种增强方法同时被开启 ({', '.join(legacy_on)}), 方法层互斥.\n"
+                "  请只保留一个 method.name, 例如:\n"
+                "    method:\n      name: \"pan\"     # 或 \"subset\" / \"dimat\"\n"
+                "  并删除其余旧开关 (pan.enabled / subset_construct.enabled / "
+                "dimat.enabled)."
             )
-        name = "pan" if pan_enabled else ("subset" if subset_enabled else "none")
+        name = legacy_on[0] if legacy_on else "none"
     else:
         name = explicit_name
         # method.name 优先级最高, 冲突时覆盖旧开关并告警
-        if name == "pan" and subset_enabled:
-            warnings.warn(
-                "method.name=\"pan\" 但 subset_construct.enabled=true, "
-                "已按 method.name 为准关闭子集构造.", stacklevel=2)
-        if name == "subset" and pan_enabled:
-            warnings.warn(
-                "method.name=\"subset\" 但 pan.enabled=true, "
-                "已按 method.name 为准关闭 PAN.", stacklevel=2)
+        legacy_conflicts = {"pan": pan_enabled, "subset": subset_enabled,
+                            "dimat": dimat_enabled}
+        for other, on in legacy_conflicts.items():
+            if on and other != name:
+                warnings.warn(
+                    f"method.name=\"{name}\" 但 {other} 旧开关为 true, "
+                    f"已按 method.name 为准关闭 {other}.", stacklevel=2)
 
     # --- 归一化回写 (保证后续模块只读一处开关) ---
     config["method"] = {"name": name}
     config.setdefault("pan", {})["enabled"] = (name == "pan")
     config.setdefault("subset_construct", {})["enabled"] = (name == "subset")
+    config.setdefault("dimat", {})["enabled"] = (name == "dimat")
 
     if name == "pan":
         from src.pan import PANConfig, load_default_pan_config, resolve_pan_model_name
@@ -198,5 +202,35 @@ def resolve_method(config: dict) -> str:
         if not config["pan"].get("base_model"):
             config["pan"]["base_model"] = base_model
         config["pan"]["model"] = model
+
+    if name == "dimat":
+        from src.dimat import DIMATConfig, VALID_DIMAT_ALGORITHMS, \
+            load_default_dimat_config
+
+        # 宿主算法校验 (文档 §3.2): DIMAT 定义在聚合算子层面, DSpodFL 聚合
+        # 参数差值的语义与 DIMAT 不兼容, 仅支持 dfedavg / dsgd
+        algorithm = str(config.get("algorithm", "dfedavg")).strip().lower()
+        if algorithm not in VALID_DIMAT_ALGORITHMS:
+            raise ValueError(
+                f"method.name=\"dimat\" 仅支持宿主算法 {VALID_DIMAT_ALGORITHMS}, "
+                f"实际 algorithm={algorithm!r}.\n"
+                f"  DIMAT 替换的是聚合算子 (对齐后加权平均), 与 DSpodFL 的差值"
+                f"聚合语义不兼容; 请改用 dfedavg 或 dsgd."
+            )
+
+        # 默认参数自动来自 config/config_dimat.yaml;
+        # 同时允许实验组在 dimat: 段直接覆写单个参数 (与 YAML 深合并习惯一致)
+        dimat_config = load_default_dimat_config()
+        overridable = ("merge_every", "warmup_rounds", "warmup_mode",
+                       "finetune_rounds", "align_target", "probe_size",
+                       "probe_shuffle", "self_in_merge", "bn_recalibrate",
+                       "bn_recalib_batches", "sinkhorn_iters", "sinkhorn_eps")
+        user_params = {k: v for k, v in config.get("dimat", {}).items()
+                       if k in overridable}
+        if user_params:
+            dimat_config = DIMATConfig.from_dict(
+                {**dimat_config.to_dict(), **user_params})
+            config["dimat"]["overrides"] = user_params
+        config["dimat"]["params"] = dimat_config.to_dict()
 
     return name

@@ -111,7 +111,9 @@ class AsyncDFLSimulator:
         model_name = sys_cfg.get("model", "AlexCifarNet")
         num_class, image_dim, image_channel = assign_dataset(dataset_name)
         if not self.test_mode:
-            trainset, testset = load_data(dataset_name, data_dir, download=False)
+            trainset, testset = load_data(
+                dataset_name, data_dir, download=False,
+                preload=sys_cfg.get("preload_data", True))
             self.partition, self.class_distribution = dirichlet_partition(
                 trainset, self.n, alpha, seed=self.seed, num_classes=num_class)
             self.testset = testset
@@ -128,7 +130,9 @@ class AsyncDFLSimulator:
             # test_mode 下若开启壁垒评估或对齐, 仍需加载测试集
             analysis_cfg = config.get("analysis", {})
             if analysis_cfg.get("barrier", False) or analysis_cfg.get("align", False):
-                _, testset = load_data(dataset_name, data_dir, download=False)
+                _, testset = load_data(
+                    dataset_name, data_dir, download=False,
+                    preload=sys_cfg.get("preload_data", True))
                 self.testset = testset
             else:
                 self.testset = None

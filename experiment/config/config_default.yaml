@@ -54,6 +54,9 @@ system:
   record_train_finish_interval: 2    # 每 N 次 TRAIN_FINISH 触发一次指标采集 (1=每次都采集)
   device: "cuda:0"                     # 计算设备 (全局唯一): cpu/cuda/cuda:0
   data_dir: "/mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/Code11/data"               # 数据根目录 (相对路径相对 experiment 目录解析; 服务器可改为绝对路径如 /home/user/data)
+  preload_data: true                  # TinyImageNet 内存常驻: 启动时一次性解码全部图像驻留内存 (~1.35GB, ~9s),
+                                      #   消除训练中重复的磁盘 IO 与 JPEG 解码 (每次访问原 ~0.13ms/张, 占数据管线 30%);
+                                      #   与 CIFAR (本就全量载入) 行为一致. 内存紧张或超大数据集可置 false 回退懒加载.
 
   # 拓扑配置
   topology_type: "exp"              # 拓扑类型: fully_connected/ring/star/grid/random/exp/spectral_gap

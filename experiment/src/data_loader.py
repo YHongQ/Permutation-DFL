@@ -257,7 +257,8 @@ class _TinyImageNetVal(torch.utils.data.Dataset):
     少数灰度图 ('L' 模式) 统一转 RGB, 避免 batch collate 通道数不一致.
     """
 
-    def __init__(self, root: str, wnid_to_idx: Dict[str, int], transform=None):
+    def __init__(self, root: str, wnid_to_idx: Dict[str, int], transform=None,
+                 preload: bool = True):
         ann_path = os.path.join(root, "val", "val_annotations.txt")
         if not os.path.exists(ann_path):
             raise FileNotFoundError(f"Tiny ImageNet 标注文件不存在: {ann_path}")
@@ -277,16 +278,26 @@ class _TinyImageNetVal(torch.utils.data.Dataset):
         # labels 列表 (与 samples 同序): 便于上层构造 targets 张量
         self.labels = [lbl for _, lbl in self.samples]
         self.transform = transform
+        # 预载: 图像一次性解码驻留内存 (默认), 消除评估时的重复磁盘 IO.
+        self._images = None
+        if preload:
+            self._images = []
+            for path, _ in self.samples:
+                with Image.open(path) as im:
+                    self._images.append(im.convert("RGB"))
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, index):
-        path, label = self.samples[index]
-        img = Image.open(path).convert("RGB")
+        if self._images is not None:
+            img = self._images[index]
+        else:
+            path, _ = self.samples[index]
+            img = Image.open(path).convert("RGB")
         if self.transform is not None:
             img = self.transform(img)
-        return img, label
+        return img, self.labels[index]
 
 
 def _prepare_tiny_imagenet(data_dir: str) -> str:
@@ -312,7 +323,53 @@ def _prepare_tiny_imagenet(data_dir: str) -> str:
     return root
 
 
-def load_tiny_imagenet(data_dir: str, download: bool = True):
+class _PreloadedDataset(torch.utils.data.Dataset):
+    """一次性预载全部图像到内存 (PIL RGB), __getitem__ 直接应用 transform.
+
+    动机 (ImageFolder 懒加载的重复开销): 每次 __getitem__ 都要 open 文件 +
+    JPEG 解码, 实测约 0.13ms/张 (占数据管线 30%); 异步 DFL 中同一客户端分片
+    每 epoch 被完整遍历一遍, 数百轮下来重复数百万次. 预载后该开销归零
+    (增强变换仍需 0.30ms/张, 无法消除 — 那是计算而非 IO).
+
+    内存代价: TinyImageNet 110k × 64×64×3 ≈ 1.35GB (uint8 PIL); 启动时
+    一次性解码 ~9s. 系统 125GB 内存下即便多实验并行 (每实验一份) 也充裕.
+    与 CIFAR (torchvision 本就全量载入内存) 行为一致.
+
+    兼容性: 提供 samples/imgs/class_to_idx/targets/labels 等 ImageFolder
+    式属性, 对上层 (dirichlet_partition / subset 构造器 / DataLoader) 透明.
+    """
+
+    def __init__(self, samples: List[tuple], transform=None,
+                 class_to_idx: Optional[Dict[str, int]] = None):
+        # samples: List[(path, label)] (ImageFolder.samples 格式)
+        self.samples = list(samples)
+        self.imgs = self.samples  # ImageFolder 别名兼容
+        self.labels = [lbl for _, lbl in self.samples]
+        self.targets = list(self.labels)
+        self.class_to_idx = class_to_idx or {}
+        # classes: 与 ImageFolder 一致 (按 class_to_idx 的值排序的类名列表)
+        self.classes = sorted(self.class_to_idx,
+                              key=lambda k: self.class_to_idx[k]) \
+            if self.class_to_idx else []
+        self.transform = transform
+        # 预载: with 确保文件句柄及时关闭 (PIL 惰性加载需强制 load)
+        self.images = []
+        for path, _ in self.samples:
+            with Image.open(path) as im:
+                self.images.append(im.convert("RGB"))
+
+    def __len__(self):
+        return len(self.images)
+
+    def __getitem__(self, index):
+        img = self.images[index]
+        if self.transform is not None:
+            img = self.transform(img)
+        return img, self.labels[index]
+
+
+def load_tiny_imagenet(data_dir: str, download: bool = True,
+                       preload: bool = True):
     """加载 Tiny ImageNet 200, 返回 (trainset, testset).
 
     - trainset: train split (100,000 张, ImageFolder 结构)
@@ -322,6 +379,11 @@ def load_tiny_imagenet(data_dir: str, download: bool = True):
     本函数遵循框架统一契约 (trainset, testset): val 作测试集 (官方 test
     split 无公开标签, 无法用于准确率评估, 故不使用 — 与 Tiny ImageNet 论文
     及 past_code 的划分口径一致).
+
+    内存常驻 (preload=True, 默认): 启动时一次性解码全部图像驻留内存
+    (~1.35GB, ~9s), 训练中按需直接应用增强变换, 消除重复磁盘 IO 与 JPEG
+    解码 (每次访问原 ~0.13ms/张, 占数据管线 30%); 与 CIFAR 的全内存行为
+    一致. preload=False 时回退 ImageFolder 懒加载 (省内存, 每次访问付 IO).
 
     预处理语义对齐 past_code (past_code/utils.py::load_data 的 IMAGENET 分支):
       - train: ColorJitter(hue=.05, saturation=.05) + RandomHorizontalFlip
@@ -335,7 +397,7 @@ def load_tiny_imagenet(data_dir: str, download: bool = True):
 
     复现性: ImageFolder 的类别扫描与 _TinyImageNetVal 的标注读取均为
     确定序 (sorted/文件序); 增强随机性由调用方种子经 torch 全局 RNG 驱动,
-    同 seed 同数据序 => 完全可复现.
+    同 seed 同数据序 => 完全可复现 (预载不改变数据内容与 RNG 消耗).
     """
     root = _prepare_tiny_imagenet(data_dir)
 
@@ -366,9 +428,16 @@ def load_tiny_imagenet(data_dir: str, download: bool = True):
         transforms.ToTensor(),
     ])
 
-    trainset = torchvision.datasets.ImageFolder(
-        root=os.path.join(root, "train"), transform=transform_train)
-    testset = _TinyImageNetVal(root, wnid_to_idx, transform=transform_test)
+    if preload:
+        folder = torchvision.datasets.ImageFolder(
+            root=os.path.join(root, "train"), transform=None)
+        trainset = _PreloadedDataset(folder.samples, transform=transform_train,
+                                     class_to_idx=folder.class_to_idx)
+    else:
+        trainset = torchvision.datasets.ImageFolder(
+            root=os.path.join(root, "train"), transform=transform_train)
+    testset = _TinyImageNetVal(root, wnid_to_idx, transform=transform_test,
+                               preload=preload)
 
     # 校验 ImageFolder 的类别映射与 wnids.txt 排序一致
     img_folder_idx = trainset.class_to_idx
@@ -385,7 +454,8 @@ def load_tiny_imagenet(data_dir: str, download: bool = True):
     return trainset, testset
 
 
-def load_tiny_imagenet_splits(data_dir: str, download: bool = True):
+def load_tiny_imagenet_splits(data_dir: str, download: bool = True,
+                              preload: bool = True):
     """加载 Tiny ImageNet 200 的三个 split, 返回 (trainset, valset, test_split).
 
     面向需要显式区分 验证/测试 的调用方 (框架内部统一使用
@@ -398,7 +468,8 @@ def load_tiny_imagenet_splits(data_dir: str, download: bool = True):
                    官方 test split 无公开标签, 不能用于准确率评估;
                    若需测试集, 请用 valset (Tiny ImageNet 论文标准口径).
 
-    预处理与 load_tiny_imagenet 完全一致 (train 增强 / val 与 test 仅 ToTensor).
+    预处理与 load_tiny_imagenet 完全一致 (train 增强 / val 与 test 仅 ToTensor);
+    preload 语义同 load_tiny_imagenet (默认内存常驻).
     """
     root = _prepare_tiny_imagenet(data_dir)
 
@@ -417,9 +488,16 @@ def load_tiny_imagenet_splits(data_dir: str, download: bool = True):
     ])
     transform_test = transforms.Compose([to_rgb, transforms.ToTensor()])
 
-    trainset = torchvision.datasets.ImageFolder(
-        root=os.path.join(root, "train"), transform=transform_train)
-    valset = _TinyImageNetVal(root, wnid_to_idx, transform=transform_test)
+    if preload:
+        folder = torchvision.datasets.ImageFolder(
+            root=os.path.join(root, "train"), transform=None)
+        trainset = _PreloadedDataset(folder.samples, transform=transform_train,
+                                     class_to_idx=folder.class_to_idx)
+    else:
+        trainset = torchvision.datasets.ImageFolder(
+            root=os.path.join(root, "train"), transform=transform_train)
+    valset = _TinyImageNetVal(root, wnid_to_idx, transform=transform_test,
+                              preload=preload)
     trainset.targets = torch.Tensor(trainset.targets)
     valset.targets = torch.Tensor(valset.labels)
 
@@ -433,7 +511,8 @@ def load_tiny_imagenet_splits(data_dir: str, download: bool = True):
     return trainset, valset, test_split
 
 
-def load_data(dataset_name: str, data_dir: str, download: bool = False):
+def load_data(dataset_name: str, data_dir: str, download: bool = False,
+              preload: bool = True):
     """统一数据加载入口: 按数据集名返回 (trainset, testset).
 
     各数据集 targets 均转为 float Tensor (兼容 dirichlet_partition).
@@ -444,13 +523,15 @@ def load_data(dataset_name: str, data_dir: str, download: bool = False):
                       QMNIST / SVHN / MNIST / TinyImageNet
         data_dir: 数据根目录 (config 的 system.data_dir)
         download: 是否允许 torchvision 下载 (默认 False, 离线环境)
+        preload: TinyImageNet 是否内存常驻 (默认 true; 仅影响懒加载的
+                 ImageFolder 路径, CIFAR/SVHN 本就全量载入内存)
     """
     name = dataset_name
     if name == "CIFAR10":
         return load_cifar10(data_dir, download=download)
 
     if name == "TinyImageNet":
-        return load_tiny_imagenet(data_dir, download=download)
+        return load_tiny_imagenet(data_dir, download=download, preload=preload)
 
     if name == "CIFAR100":
         _prepare_cifar100(data_dir)

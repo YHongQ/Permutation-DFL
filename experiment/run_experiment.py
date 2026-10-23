@@ -12,7 +12,7 @@
     --i-seed N                      全局随机种子 (system.i_seed)
     --non-iid-alpha F               Dirichlet Non-IID 浓度 (system.non_iid_alpha)
     --record-train-finish-interval N 每 N 次 TRAIN_FINISH 采集一次指标
-    --method-name {none,pan,subset} 方法层 (method.name)
+    --method-name {none,pan,subset,dimat,tna} 方法层 (method.name)
     --algorithm NAME                聚合算法 (algorithm)
     --lr F                          学习率 (client.lr)
     --batch-size N                  本地 batch 大小 (client.batch_size)
@@ -39,14 +39,17 @@ from src.utils import MakeOutDir
 
 
 def _method_name_arg(value: str) -> str:
-    """argparse 类型校验: method-name 仅接受 none/pan/subset (大小写不敏感)."""
+    """argparse 类型校验: method-name 仅接受 none/pan/subset/dimat/tna
+    (大小写不敏感)."""
     name = str(value).strip().lower()
     if name not in VALID_METHOD_NAMES:
         raise argparse.ArgumentTypeError(
             f"method-name 必须是 {VALID_METHOD_NAMES} 之一, 实际: {value!r}\n"
             f"  - none  : 不使用增强方法\n"
             f"  - pan   : PAN 位置感知神经元\n"
-            f"  - subset: 子集构造"
+            f"  - subset: 子集构造\n"
+            f"  - dimat : 训练期神经元对齐 (预留, 尚未实现)\n"
+            f"  - tna   : 固定神经元锚点 (预留, 尚未实现)"
         )
     return name
 
@@ -79,7 +82,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "(覆盖 system.record_train_finish_interval)")
     parser.add_argument("--method-name", "--method_name", dest="method_name",
                         type=_method_name_arg, default=None,
-                        help="方法层: none/pan/subset (覆盖 method.name)")
+                        help="方法层: none/pan/subset/dimat/tna (覆盖 method.name; "
+                             "dimat/tna 为预留枚举, 尚未实现, 启用即报错)")
     parser.add_argument("--algorithm", type=str, default=None,
                         help="聚合算法: dfedavg/dfedsam/dspodfl/dsgd (覆盖 algorithm)")
     # --- 训练超参数覆盖 (client 段与 system.num_round) ---
@@ -171,7 +175,7 @@ def main():
     if overridden:
         print(f"[run] 命令行覆盖参数: {', '.join(overridden)}")
 
-    # 方法层选择 (none/pan/subset): 互斥校验 + PAN 自动导入与模型绑定
+    # 方法层选择 (none/pan/subset/dimat/tna): 互斥校验 + PAN 自动导入与模型绑定
     # 必须在创建结果目录之前完成, 使目录名体现实际使用的模型 (如 ..._AlexCifarNetPAN_)
     method_name = resolve_method(config)
 
@@ -199,7 +203,8 @@ def main():
     print(f"拓扑: {config['system'].get('topology_type', 'random')}")
     print(f"轮数: {config['system']['num_round']}")
     print(f"聚合算法: {algorithm}")
-    print(f"方法层: {method_name} (pan=位置感知神经元 / subset=子集构造 / none=不处理置换错位)")
+    print(f"方法层: {method_name} (pan=位置感知神经元 / subset=子集构造 / "
+          f"none=不处理置换错位; dimat/tna 为预留枚举, 尚未实现)")
     print(f"测试模式: {config.get('experiment', {}).get('test_mode', False)}")
     print(f"结果目录: {result_dir}")
     print(f"{'='*60}\n")

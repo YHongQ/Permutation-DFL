@@ -476,8 +476,8 @@ class AsyncDFLClient:
             f"PAN 已启用 | model={self._model_name} | "
             f"pe_way={self._pan_cfg.get('pe_way', 'sin')} | "
             f"pe_t={self._pan_cfg.get('pe_t', 1.0)} | "
-            f"pe_op={self._pan_cfg.get('pe_op', 'add')} | "
-            f"pe_alpha={self._pan_cfg.get('pe_alpha', 0.15)} | "
+            f"pe_op={self._pan_cfg.get('pe_op', 'mul')} | "
+            f"pe_alpha={self._pan_cfg.get('pe_alpha', 0.1)} | "
             f"pe_ratio={self._pan_cfg.get('pe_ratio', 1.0)}",
             extra={"tag": "PAN配置"},
         )

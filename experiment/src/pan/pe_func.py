@@ -73,16 +73,40 @@ def build_pe_masks(sizes, pe_op: str, pe_t: float, pe_alpha: float,
     return masks
 
 
-def apply_pe(hs: torch.Tensor, mask: torch.Tensor, pe_op: str) -> torch.Tensor:
-    """把位置编码施加到卷积层的预激活输出上.
+def build_pe_fc_masks(sizes, pe_op: str, pe_t: float, pe_alpha: float,
+                      pe_ratio: float) -> list:
+    """为各隐藏 Linear 层生成 (1, J) 形状的位置编码掩码.
 
-    论文定义的位置是 h_l = f(W·h + b + e), 即加在激活函数之前;
-    AlexCifarNet 的 Conv2d 与后继 ReLU 是两个独立子层,
-    因此本函数紧跟 Conv2d 调用即可保证语义一致.
+    对应官方 MLPPENet 的全连接注入: mask shape (1, J) 广播到 (B, J).
+    仅用于隐藏 Linear 层 (输出层不加, 论文约束).
 
     Args:
-        hs: 卷积层输出 (B, C, H, W)
-        mask: 位置编码 (1, C, 1, 1)
+        sizes: 各隐藏 Linear 层的输出维度列表, 如 [384, 192]
+        pe_op/pe_t/pe_alpha/pe_ratio: 位置编码超参
+
+    Returns:
+        masks: list[torch.Tensor], 每个元素 shape (1, J)
+    """
+    masks = []
+    for size in sizes:
+        pe = sin_pe_func(
+            pe_op=pe_op, pe_t=pe_t, pe_alpha=pe_alpha,
+            pe_ratio=pe_ratio, n_hidden=size,
+        )
+        masks.append(pe.reshape((1, -1)))
+    return masks
+
+
+def apply_pe(hs: torch.Tensor, mask: torch.Tensor, pe_op: str) -> torch.Tensor:
+    """把位置编码施加到层的预激活输出上 (卷积/全连接/残差块通用).
+
+    论文定义的位置是 h_l = f(W·h + b + e), 即加在激活函数之前;
+    AlexCifarNet 的 Conv2d 与后继 ReLU 是两个独立子层, 因此本函数紧跟
+    Conv2d 调用即可保证语义一致; 残差网络中加在 BN 输出上 (Conv→BN→PE→ReLU).
+
+    Args:
+        hs: 层输出 (B, C, H, W) 或 (B, J)
+        mask: 位置编码 (1, C, 1, 1) 或 (1, J), 广播到 hs 的形状
         pe_op: "add" 或 "mul"
 
     Returns:

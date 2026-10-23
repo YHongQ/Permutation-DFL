@@ -127,40 +127,34 @@ analysis:
   barrier: false                     # 是否记录损失/准确率壁垒
   align: false                      # 是否启用 BFS 树置换对齐 (固定中心节点, 逐层激活匹配)
 
-# --- 子集构造 (动态配比 + 两阶段筛选 + 统一初始比例) ---
-# 仅控制是否启用; 细节参数在 config/config_subset.yaml 中定义
-subset_construct:
-  enabled: false                    # 旧开关: 此处默认开启 (如需切换请优先使用 method.name)
-
-# --- PAN 位置感知神经元 (CVPR 2022) ---
-# 仅控制是否启用; 细节参数默认取自 config/config_pan.yaml (自动导入)
-# 如需针对某组实验临时改超参, 可直接在此覆写单个 pe_* 字段, 例如:
-#   pan:
-#     enabled: true
-#     pe_op: "mul"
-#     pe_alpha: 0.05
-pan:
-  enabled: false
-
-# --- 方法层选择 (增强方法互斥开关) ---
+# --- 方法层选择 (增强方法互斥开关, 本文件仅保留此一项方法层配置) ---
 # 与上面的 algorithm (聚合/训练策略) 是两个正交的层次:
 #   algorithm  = 怎么聚合与更新 (dfedavg / dfedsam / dspodfl / dsgd)
-#   method     = 用哪种增强手段 (pan / subset / none)
-# 可选值:
-#   "none"  : 不使用增强方法
+#   method     = 用哪种增强手段 (none / pan / subset / dimat / tna)
+# 可选值 (name 字段, 大小写不敏感):
+#   "none"  : 不使用增强方法 (默认生效)
 #   "pan"   : PAN 位置感知神经元 — 自动切换为带位置编码的模型变体,
-#             位置编码超参全部在 config/config_pan.yaml 中 (自动导入 + 自动设置)
+#             位置编码超参全部在 config/config_pan.yaml 中 (自动导入 + 自动设置);
+#             可用基础模型: AlexCifarNet / LeNet / MLP / ResNet8 /
+#             ResNet18|34|50|101|152 (无 PAN 变体的模型会明确报错)
 #   "subset": 子集构造 — 动态配比两阶段筛选, 参数全部在 config/config_subset.yaml 中
-# 优先级规则 (详见 src/config_loader.py::resolve_method):
-#   1) method.name 优先级最高; 与旧开关冲突时以它为准, 另一种方法被强制关闭并告警;
-#   2) method.name: "none" 时回退为旧开关写法 (pan.enabled / subset_construct.enabled),
-#      此时两者同时为 true 视为配置错误, 启动即报错并给出修正提示;
-#   3) 各方法的细节参数一律放在各自的 config/config_<name>.yaml 中, 不要堆在本文件.
+#   "dimat" : 训练期神经元对齐 (预留枚举, 尚未实现; 启用时启动报错并提示实现文档)
+#   "tna"   : 固定神经元锚点 (预留枚举, 尚未实现; 启用时启动报错并提示实现文档)
+# 解析规则 (详见 src/config_loader.py::resolve_method):
+#   1) method.name 取值合法即生效; dimat/tna 识别为合法枚举但启动时抛
+#      NotImplementedError (不会静默退化为 none);
+#   2) method.name 缺省或为 "none" 时回退旧开关推断 (pan.enabled /
+#      subset_construct.enabled, 二者同开视为配置冲突);
+#   3) 各方法的细节参数一律放在各自的 config/config_<name>.yaml 中, 不堆在本文件.
 # 扩展新方法: 在 src/config_loader.py 的 VALID_METHOD_NAMES 中加一个名字,
 #             新建 config/config_<name>.yaml, 并在 resolve_method 中补充自动设置逻辑.
+
 method:
-  name: "subset"
-  # name: "none"
+  name: "none"
+  # name: "subset"
+  # name: "pan"
+  # name: "dimat"
+  # name: "tna"
 
 # --- 算法选择 ---
 # 通过修改 algorithm 字段即可切换不同算法:

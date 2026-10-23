@@ -58,7 +58,7 @@ pkill -f run_experiment.py
 | `--i-seed` | int | `system.i_seed` | `--i-seed 777` |
 | `--non-iid-alpha` | float | `system.non_iid_alpha` | `--non-iid-alpha 0.3` |
 | `--record-train-finish-interval` | int | `system.record_train_finish_interval` | `--record-train-finish-interval 5` |
-| `--method-name` | none/pan/subset | `method.name` | `--method-name pan` |
+| `--method-name` | none/pan/subset/dimat/tna | `method.name` | `--method-name pan` |
 | `--algorithm` | str | `algorithm` | `--algorithm dspodfl` |
 | `--lr` | float | `client.lr` | `--lr 0.05` |
 | `--batch-size` | int | `client.batch_size` | `--batch-size 64` |
@@ -66,8 +66,9 @@ pkill -f run_experiment.py
 | `--num-round` | int | `system.num_round` | `--num-round 500` |
 
 - 连字符与下划线写法等价（`--num-client` = `--num_client`）；
-- `--method-name` 仅接受 `none`/`pan`/`subset`，非法值直接报错退出；
-- `--method-name pan` 时模型自动切换为带位置编码的变体（如 `AlexCifarNet` → `AlexCifarNetPAN`），目录名随之体现；
+- `--method-name` 仅接受 `none`/`pan`/`subset`/`dimat`/`tna`，非法值直接报错退出；`dimat`/`tna` 为预留枚举（实现文档见仓库根目录），尚未实现，启用时启动报错并提示，不会静默按基线运行；
+- `--method-name pan` 时模型自动切换为带位置编码的变体（`AlexCifarNet`→`AlexCifarNetPAN`、`LeNet`→`LeNetPAN`、`ResNet8`→`ResNet8PAN`、`ResNet18/34/50/101/152`→对应 `*PAN`），目录名随之体现；无 PAN 变体的模型（CNN/MobileNetV2/VGG*）会明确报错；
+- PAN 超参默认取自 `config/config_pan.yaml`（`pe_op="mul"`、`pe_alpha=0.1`，与论文主实验对齐），位置编码不进 state_dict，通信量与基线一致；
 - `dsgd` 算法会强制 `num_local_epoch=1`（框架行为），需 E>1 时请用 `dfedavg`。
 
 ## 4.5 常用实验组配置快捷脚本

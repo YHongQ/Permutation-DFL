@@ -49,10 +49,6 @@ analysis:
   barrier: false
   align: false
 
-subset_construct:
-  enabled: false
-pan:
-  enabled: false
 method:
   name: "subset"
 

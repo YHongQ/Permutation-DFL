@@ -9,12 +9,23 @@ import yaml
 
 
 # --- 可选的方法层 Machine (与 algorithm 执行层并列, 互斥) ---
-# "none"  : 不使用增强方法
+# "none"  : 不使用增强方法 (默认)
 # "pan"   : PAN 位置感知神经元 (CVPR 2022), 位置编码参数见 config/config_pan.yaml
 # "subset": 子集构造 (动态配比 + 两阶段筛选), 参数见 config/config_subset.yaml
-# 扩展新方法: 在此元组中加一个名字 + 新增 config/config_<name>.yaml + 在下方
-#            resolve_method 中补充对应的「自动设置」分支即可.
-VALID_METHOD_NAMES = ("none", "pan", "subset")
+# "dimat" : 预留枚举 (训练期神经元对齐, 实现文档见仓库根目录
+#           DIMAT_DFL_Implementation.md), 尚未实现, 启动时明确报错
+# "tna"   : 预留枚举 (固定神经元锚点, 实现文档见仓库根目录
+#           TNA-PFN_DFL_Implementation.md), 尚未实现, 启动时明确报错
+# 扩展新方法: 在下方 UNIMPLEMENTED_METHOD_DOCS 之外的名字, 需新增
+#            config/config_<name>.yaml + 在 resolve_method 中补充自动设置分支.
+VALID_METHOD_NAMES = ("none", "pan", "subset", "dimat", "tna")
+
+# 已注册但尚未实现的方法 -> 实现文档路径提示 (启动时抛 NotImplementedError,
+# 避免静默退化为无增强的基线, 参见 resolve_method)
+UNIMPLEMENTED_METHOD_DOCS: dict = {
+    "dimat": "DIMAT_DFL_Implementation.md",
+    "tna": "TNA-PFN_DFL_Implementation.md",
+}
 
 
 def _deep_merge(base: dict, override: dict) -> dict:
@@ -62,12 +73,17 @@ def resolve_method(config: dict) -> str:
     """解析「方法层」选择并完成自动设置 (幂等, 可重复调用).
 
     两套写法:
-      1) 新写法 (推荐): method.name ∈ {none, pan, subset}, 优先级最高;
-         与旧开关冲突时以 method.name 为准, 另一种方法被强制关闭并给出告警.
+      1) 新写法 (推荐): method.name ∈ {none, pan, subset, dimat, tna},
+          优先级最高; 与旧开关冲突时以 method.name 为准, 另一种方法被强制
+          关闭并给出告警.
       2) 旧写法: 只有 pan.enabled / subset_construct.enabled;
-         此时二者同时为 true 视为配置冲突, 直接抛 ValueError 并给出修正提示.
+          此时二者同时为 true 视为配置冲突, 直接抛 ValueError 并给出修正提示.
+
+    dimat / tna 为已注册但尚未实现的预留方法: 枚举合法、可被正确解析,
+    但启动时抛 NotImplementedError 并提示实现文档, 不会静默按 none 运行.
 
     自动设置内容 (以 pan 为例):
+      - 校验 system.model 存在 PAN 变体 (无变体时明确报错, 不静默退化基线);
       - 加载 config/config_pan.yaml (若未指定其他路径), 解析结果回填到
         config["pan"]["params"], 供客户端与日志记录使用;
       - 若 auto_switch_model=true, 自动把 system.model 映射为带位置编码的
@@ -80,7 +96,9 @@ def resolve_method(config: dict) -> str:
         解析后生效的方法名: "none" / "pan" / "subset"
 
     Raises:
-        ValueError: method.name 取值非法, 或旧写法下两种方法同时开启
+        ValueError: method.name 取值非法, 旧写法下两种方法同时开启,
+                    或 pan 模式下模型无 PAN 变体
+        NotImplementedError: method.name 为尚未实现的预留方法 (dimat/tna)
     """
     method_node = config.get("method", {})
     if isinstance(method_node, str):  # 兼容 method: "pan" 简写
@@ -96,9 +114,20 @@ def resolve_method(config: dict) -> str:
     if explicit_name not in VALID_METHOD_NAMES:
         raise ValueError(
             f"method.name 必须是 {VALID_METHOD_NAMES} 之一, 实际: {explicit_name}\n"
-            f"  - none  : 不使用增强方法\n"
+            f"  - none  : 不使用增强方法 (默认)\n"
             f"  - pan   : PAN 位置感知神经元 (参数见 config/config_pan.yaml)\n"
-            f"  - subset: 子集构造 (参数见 config/config_subset.yaml)"
+            f"  - subset: 子集构造 (参数见 config/config_subset.yaml)\n"
+            f"  - dimat : 训练期神经元对齐 (预留, 尚未实现)\n"
+            f"  - tna   : 固定神经元锚点 (预留, 尚未实现)"
+        )
+
+    # 预留方法 (已注册未实现): 明确报错, 避免静默退化为无增强基线.
+    # 置于任何延迟导入 (torch) 之前, 保证报错路径不依赖重依赖环境.
+    if explicit_name in UNIMPLEMENTED_METHOD_DOCS:
+        raise NotImplementedError(
+            f"method.name=\"{explicit_name}\" 为已注册但尚未实现的预留方法.\n"
+            f"  实现方案见仓库根目录: {UNIMPLEMENTED_METHOD_DOCS[explicit_name]}\n"
+            f"  如需先跑基线请使用 method.name: \"none\"."
         )
 
     if explicit_name == "none":
@@ -133,6 +162,22 @@ def resolve_method(config: dict) -> str:
 
     if name == "pan":
         from src.pan import PANConfig, load_default_pan_config, resolve_pan_model_name
+        from src.pan.config import PAN_MODEL_MAP, has_pan_variant
+
+        # 模型必须有 PAN 变体 (基础模型名有映射, 或已手填 PAN 变体名,
+        # 如 auto_switch_model=false 时直接写 AlexCifarNetPAN), 否则明确
+        # 报错, 杜绝 VGG/MobileNet/CNN 等无变体模型静默跑成无增强基线
+        system_cfg = config.setdefault("system", {})
+        base_model = system_cfg.get("model")
+        if not (has_pan_variant(base_model)
+                or base_model in PAN_MODEL_MAP.values()):
+            supported = ", ".join(sorted(PAN_MODEL_MAP.keys()))
+            raise ValueError(
+                f"method.name=\"pan\" 但模型 {base_model!r} 没有 PAN 变体, "
+                f"继续运行将静默退化为无增强基线, 已阻止.\n"
+                f"  可用 PAN 变体的基础模型: {supported}\n"
+                f"  或改用 method.name: \"none\" / \"subset\"."
+            )
 
         # 默认参数自动来自 config/config_pan.yaml;
         # 同时允许实验组在 pan: 段直接覆写单个参数 (与 YAML 深合并习惯一致)
@@ -146,8 +191,6 @@ def resolve_method(config: dict) -> str:
             config["pan"]["overrides"] = user_params
         config["pan"]["params"] = pan_config.to_dict()
 
-        system_cfg = config.setdefault("system", {})
-        base_model = system_cfg.get("model")
         model = resolve_pan_model_name(base_model, pan_config.auto_switch_model)
         if model != base_model:
             system_cfg["model"] = model

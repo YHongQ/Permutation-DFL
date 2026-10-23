@@ -3,13 +3,24 @@
 
 模型清单:
   - AlexCifarNet   : 基线网络 (CIFAR 32×32×3, num_classes 参数化, 默认 10)
-  - AlexCifarNetPAN: 带位置感知神经元的位置编码版本 (CVPR 2022, FedPAN)
+  - AlexCifarNetPAN: 带位置感知神经元的位置编码版本 (CVPR 2022, FedPAN;
+                     features 全部 Conv2d + classifier 隐藏 Linear 注入 PE,
+                     输出层不加)
   - LeNet          : 28×28 灰度数据集 (MNIST/FashionMNIST/EMNIST/QMNIST)
+  - LeNetPAN       : LeNet + PAN (conv1/conv2/fc1/fc2 注入 PE, fc3 输出层不加)
+  - MLP            : 多层感知机 (28×28, 结构对齐官方 MLPPENet)
+  - MLPPAN         : MLP + PAN (所有隐藏 Linear 注入 PE, 输出层不加)
   - CNN            : 32×32 通用 CNN (CIFAR/SVHN)
   - ResNet8        : 轻量 ResNet (32×32 CIFAR / 64×64 TinyImageNet, 8 个权重层)
+  - ResNet8PAN     : ResNet8 + PAN 残差块 (Conv→BN→PE→ReLU, shortcut 也加 PE)
   - MobileNetV2    : CIFAR 适配 MobileNetV2 (32×32×3, 倒残差块, ~350 万参数)
-  - ResNet18/34/50 : torchvision ResNet (weights=None, 离线可用)
+  - ResNet18/34/50/101/152 : torchvision ResNet (weights=None, 离线可用)
+  - ResNet18/34/50/101/152PAN : 对应 ResNet + PAN 残差块 (state_dict 与基线一致)
   - VGG11/VGG11_bn : torchvision VGG (weights=None, 离线可用)
+
+PAN 变体通过 src/pan/config.py::PAN_MODEL_MAP 自动切换 (method.name="pan"),
+位置编码不进 state_dict, 通信量与对应基线完全一致; A=0 或 T=0 时前向与
+基线逐元素一致 (退化自检, 见 tests/test_pan.py).
 
 所有模型均提供 forward_with_features (返回倒数第二层特征), 以兼容
 subset_constructor 的 PM 原型筛选路径.
@@ -20,7 +31,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torchvision.models as tv_models
 
-from src.pan import PANConfig, apply_pe, build_pe_masks, load_default_pan_config
+from src.pan import (PANConfig, apply_pe, build_pe_fc_masks, build_pe_masks,
+                     load_default_pan_config)
 
 
 class AlexCifarNet(nn.Module):
@@ -83,6 +95,7 @@ class AlexCifarNetPAN(AlexCifarNet):
 
     来源: Li et al., "Federated Learning with Position-Aware Neurons", CVPR 2022.
     参考实现: FedPAN-main/FedPAN-main/networks/vgg.py::VGGPENet
+              (Conv) + networks/mlp.py::MLPPENet (隐藏 Linear)
 
     论文定义 (Eq.2~Eq.5), f 为后继非线性:
         PAN+ (add): h = f(W·x + b + e),      e_j = A · sin(2π·T·j/J)
@@ -90,14 +103,21 @@ class AlexCifarNetPAN(AlexCifarNet):
     AlexCifarNet 中 Conv2d 与 ReLU 是两个独立子层, 因此位置编码紧跟 Conv2d
     输出注入即等价于论文中"加到预激活值上"的语义.
 
+    注入范围 (审计文档问题 2 修正): 论文要求 "apply PANs to ALL hidden
+    layers", 官方 MLPPENet 对所有隐藏 Linear 加 PE 仅跳过输出层. 因此
+    除 features 内全部 Conv2d 外, classifier 的两个隐藏 Linear
+    (4096->384, 384->192) 也注入位置编码 (Linear 之后、ReLU 之前),
+    末层输出 Linear (192->num_classes) 不加.
+
     设计要点:
-        - 位置编码 self.pes 以普通 list[torch.Tensor] 保存, **不注册为 buffer
-          或 Parameter**: 因此不进 state_dict (DFedAvg 加权平均不受影响),
-          get_model_size_bytes 也不计入, 通信量与基线完全一致.
+        - 位置编码 self.pes / self.pes_fc 以普通 list[torch.Tensor] 保存,
+          **不注册为 buffer 或 Parameter**: 因此不进 state_dict
+          (DFedAvg 加权平均不受影响), get_model_size_bytes 也不计入,
+          通信量与基线完全一致.
         - 位置编码固定不可学习, 由 pe_* 超参确定性生成, 各客户端天然一致,
           无需随模型传输.
         - A=0 或 T=0 时退化为普通神经元, 此时前向与 AlexCifarNet 完全一致
-          (可用作自检).
+          (可用作自检, 见 tests/test_pan.py).
     """
 
     supported_dims = {32}
@@ -123,8 +143,28 @@ class AlexCifarNetPAN(AlexCifarNet):
                 pe_channel_sizes.append(layer.out_channels)
         self.pe_channel_sizes = pe_channel_sizes
 
+        # classifier 隐藏 Linear 层: {classifier 子层下标: pes_fc 下标}
+        # 规则 (对齐官方 MLPPENet.pe_ids): 所有隐藏 Linear 都注入 PE,
+        # 跳过最后一个 Linear (输出分类层, 论文约束).
+        # AlexCifarNet classifier = [Linear(4096,384), ReLU,
+        #                            Linear(384,192), ReLU, Linear(192,10)]
+        # -> pe_fc_ids = [0, 2], pe_fc_sizes = [384, 192]
+        self._pe_fc_layer_map = {}
+        pe_fc_sizes = []
+        linear_ids = [idx for idx, layer in enumerate(self.classifier)
+                      if isinstance(layer, nn.Linear)]
+        for idx in linear_ids[:-1]:
+            self._pe_fc_layer_map[idx] = len(pe_fc_sizes)
+            pe_fc_sizes.append(self.classifier[idx].out_features)
+        self.pe_fc_sizes = pe_fc_sizes
+
         self.pes = build_pe_masks(
             sizes=pe_channel_sizes,
+            pe_op=self.pe_op, pe_t=self.pe_t,
+            pe_alpha=self.pe_alpha, pe_ratio=self.pe_ratio,
+        )
+        self.pes_fc = build_pe_fc_masks(
+            sizes=pe_fc_sizes,
             pe_op=self.pe_op, pe_t=self.pe_t,
             pe_alpha=self.pe_alpha, pe_ratio=self.pe_ratio,
         )
@@ -138,10 +178,22 @@ class AlexCifarNetPAN(AlexCifarNet):
                 x = apply_pe(x, self.pes[pe_idx], self.pe_op)
         return x
 
+    def _forward_classifier(self, x):
+        """过 classifier, 在隐藏 Linear 之后、ReLU 之前注入位置编码.
+
+        输出层 (最后一个 Linear) 不加 PE (论文约束: PAN 只作用于隐藏层).
+        """
+        for idx, layer in enumerate(self.classifier):
+            x = layer(x)
+            pe_idx = self._pe_fc_layer_map.get(idx)
+            if pe_idx is not None:
+                x = apply_pe(x, self.pes_fc[pe_idx], self.pe_op)
+        return x
+
     def forward(self, x):
         out = self._forward_features(x)
         out = out.view(out.size(0), 4096)
-        out = self.classifier(out)
+        out = self._forward_classifier(out)
         return out
 
     def forward_with_features(self, x):
@@ -149,8 +201,11 @@ class AlexCifarNetPAN(AlexCifarNet):
         out = self._forward_features(x)
         out = out.view(out.size(0), 4096)
         feat = out
-        for layer in self.classifier[:-1]:
+        for idx, layer in enumerate(self.classifier[:-1]):
             feat = layer(feat)
+            pe_idx = self._pe_fc_layer_map.get(idx)
+            if pe_idx is not None:
+                feat = apply_pe(feat, self.pes_fc[pe_idx], self.pe_op)
         logits = self.classifier[-1](feat)
         return logits, feat
 
@@ -209,6 +264,173 @@ class LeNet(nn.Module):
         out = F.relu(self.fc1(out), inplace=True)
         feat = F.relu(self.fc2(out), inplace=True)
         logits = self.fc3(feat)
+        return logits, feat
+
+
+class LeNetPAN(LeNet):
+    """带位置感知神经元 (PAN) 的 LeNet (28×28 灰度数据集).
+
+    注入范围 (论文 "apply PANs to ALL hidden layers" + 官方
+    VGGPENet/MLPPENet 语义): conv1 (6 通道) / conv2 (16 通道) /
+    fc1 (120) / fc2 (84) 均注入位置编码; fc3 为输出分类层, 不加 PE.
+    注入位置: Conv2d/Linear 输出之后、ReLU 之前 (即预激活值上, 论文
+    Eq.2~Eq.5); Conv 用 (1, C, 1, 1) 掩码, FC 用 (1, J) 掩码.
+    位置编码以普通 tensor 属性保存, 不进 state_dict, 通信量与基线一致.
+    """
+
+    supported_dims = {28}
+
+    def __init__(self, pan_cfg=None, num_classes=10, in_channels=1):
+        super().__init__(num_classes=num_classes, in_channels=in_channels)
+        cfg = _resolve_pan_cfg(pan_cfg)
+
+        # 仅保存标量, 避免 whole-model pickle 依赖配置类
+        self.pe_way = cfg.pe_way
+        self.pe_t = cfg.pe_t
+        self.pe_op = cfg.pe_op
+        self.pe_alpha = cfg.pe_alpha
+        self.pe_ratio = cfg.pe_ratio
+
+        # 隐藏层输出维度: [conv1, conv2, fc1, fc2] (fc3 为输出层, 不加)
+        self.pe_channel_sizes = [self.conv1.out_channels,
+                                 self.conv2.out_channels]
+        self.pe_fc_sizes = [self.fc1.out_features, self.fc2.out_features]
+
+        self.pes = build_pe_masks(
+            sizes=self.pe_channel_sizes,
+            pe_op=self.pe_op, pe_t=self.pe_t,
+            pe_alpha=self.pe_alpha, pe_ratio=self.pe_ratio,
+        )
+        self.pes_fc = build_pe_fc_masks(
+            sizes=self.pe_fc_sizes,
+            pe_op=self.pe_op, pe_t=self.pe_t,
+            pe_alpha=self.pe_alpha, pe_ratio=self.pe_ratio,
+        )
+
+    def forward(self, x):
+        out = F.relu(apply_pe(self.conv1(x), self.pes[0], self.pe_op),
+                     inplace=True)                                   # 6×28×28
+        out = F.max_pool2d(out, 2)                                   # 6×14×14
+        out = F.relu(apply_pe(self.conv2(out), self.pes[1], self.pe_op),
+                     inplace=True)                                   # 16×10×10
+        out = F.max_pool2d(out, 2)                                   # 16×5×5
+        out = out.view(out.size(0), -1)
+        out = F.relu(apply_pe(self.fc1(out), self.pes_fc[0], self.pe_op),
+                     inplace=True)
+        feat = F.relu(apply_pe(self.fc2(out), self.pes_fc[1], self.pe_op),
+                      inplace=True)
+        logits = self.fc3(feat)
+        return logits
+
+    def forward_with_features(self, x):
+        """返回 (logits, features): features 为 fc3 的输入 (84 维)."""
+        out = F.relu(apply_pe(self.conv1(x), self.pes[0], self.pe_op),
+                     inplace=True)
+        out = F.max_pool2d(out, 2)
+        out = F.relu(apply_pe(self.conv2(out), self.pes[1], self.pe_op),
+                     inplace=True)
+        out = F.max_pool2d(out, 2)
+        out = out.view(out.size(0), -1)
+        out = F.relu(apply_pe(self.fc1(out), self.pes_fc[0], self.pe_op),
+                     inplace=True)
+        feat = F.relu(apply_pe(self.fc2(out), self.pes_fc[1], self.pe_op),
+                      inplace=True)
+        logits = self.fc3(feat)
+        return logits, feat
+
+
+class MLP(nn.Module):
+    """多层感知机 (28×28 灰度数据集: MNIST/FashionMNIST/QMNIST/EMNIST).
+
+    结构对齐官方 FedPAN MLPPENet (networks/mlp.py):
+        Linear(784, n_hidden) -> ReLU
+        Linear(n_hidden, n_hidden) -> ReLU
+        Linear(n_hidden, n_hidden) -> ReLU
+        Linear(n_hidden, num_classes)
+    前三个 Linear 为隐藏层 (PAN 注入对象), 最后一个为输出分类层.
+    """
+
+    supported_dims = {28}
+
+    def __init__(self, num_classes: int = 10, n_hidden: int = 1024):
+        super().__init__()
+        self.n_hidden = n_hidden
+        self.layers = nn.Sequential(
+            nn.Linear(784, n_hidden),
+            nn.ReLU(inplace=True),
+            nn.Linear(n_hidden, n_hidden),
+            nn.ReLU(inplace=True),
+            nn.Linear(n_hidden, n_hidden),
+            nn.ReLU(inplace=True),
+            nn.Linear(n_hidden, num_classes),
+        )
+
+    def forward(self, x):
+        return self.layers(x.view(x.size(0), -1))
+
+    def forward_with_features(self, x):
+        """返回 (logits, features): features 为最后隐藏 ReLU 输出 (n_hidden 维)."""
+        feat = x.view(x.size(0), -1)
+        for layer in self.layers[:-1]:
+            feat = layer(feat)
+        logits = self.layers[-1](feat)
+        return logits, feat
+
+
+class MLPPAN(MLP):
+    """带位置感知神经元 (PAN) 的 MLP (移植自官方 MLPPENet).
+
+    注入规则与官方完全一致 (官方 pe_ids=[0,2,4]): 所有隐藏 Linear 层
+    注入位置编码, 唯独跳过最后的输出 Linear; 注入位置为 Linear 之后、
+    ReLU 之前, mask 形状 (1, J). 位置编码不进 state_dict.
+    """
+
+    supported_dims = {28}
+
+    def __init__(self, pan_cfg=None, num_classes: int = 10, n_hidden: int = 1024):
+        super().__init__(num_classes=num_classes, n_hidden=n_hidden)
+        cfg = _resolve_pan_cfg(pan_cfg)
+
+        self.pe_way = cfg.pe_way
+        self.pe_t = cfg.pe_t
+        self.pe_op = cfg.pe_op
+        self.pe_alpha = cfg.pe_alpha
+        self.pe_ratio = cfg.pe_ratio
+
+        # {layers 子层下标: pes_fc 下标}; 末个 Linear 为输出层, 不加 PE
+        self._pe_fc_layer_map = {}
+        pe_fc_sizes = []
+        linear_ids = [idx for idx, layer in enumerate(self.layers)
+                      if isinstance(layer, nn.Linear)]
+        for idx in linear_ids[:-1]:
+            self._pe_fc_layer_map[idx] = len(pe_fc_sizes)
+            pe_fc_sizes.append(self.layers[idx].out_features)
+        self.pe_fc_sizes = pe_fc_sizes
+
+        self.pes_fc = build_pe_fc_masks(
+            sizes=pe_fc_sizes,
+            pe_op=self.pe_op, pe_t=self.pe_t,
+            pe_alpha=self.pe_alpha, pe_ratio=self.pe_ratio,
+        )
+
+    def forward(self, x):
+        hs = x.view(x.size(0), -1)
+        for idx, layer in enumerate(self.layers):
+            hs = layer(hs)
+            pe_idx = self._pe_fc_layer_map.get(idx)
+            if pe_idx is not None:
+                hs = apply_pe(hs, self.pes_fc[pe_idx], self.pe_op)
+        return hs
+
+    def forward_with_features(self, x):
+        """返回 (logits, features): features 为最后隐藏 ReLU 输出 (n_hidden 维)."""
+        feat = x.view(x.size(0), -1)
+        for idx, layer in enumerate(self.layers[:-1]):
+            feat = layer(feat)
+            pe_idx = self._pe_fc_layer_map.get(idx)
+            if pe_idx is not None:
+                feat = apply_pe(feat, self.pes_fc[pe_idx], self.pe_op)
+        logits = self.layers[-1](feat)
         return logits, feat
 
 
@@ -506,6 +728,153 @@ class _ResNetWithFeatures(tv_models.ResNet):
         return logits, feat
 
 
+# ----------------------------------------------------------------------
+# PAN 残差块 (审计文档问题 3)
+# ----------------------------------------------------------------------
+# 注入位置严格对齐官方 FedPAN PEBasicBlock/PEBottleneck
+# (FedPAN-main/FedPAN-main/networks/resnet.py):
+#   - 块内: Conv -> BN -> PE -> ReLU (PE 加在 BN 输出上, 不是残差和上);
+#   - 第二个 BN 的输出加 pe2 后参与残差相加, 残差相加之后才 ReLU;
+#   - shortcut/downsample 分支 (stride≠1 或 in≠out 的 1×1 Conv) 的输出
+#     也加 sc_pe (官方 sc_pe);
+#   - stem 与输出 fc 不加 PE (官方 CifarPEResNet 对 stem 用 pe_ratio=0.0
+#     即 no-op; 论文约束输出层不加).
+# 实现方式: 子类化 torchvision/本仓库的残差块 + __class__ 切换 (复刻
+# _ResNetWithFeatures 的既有模式), 不新增任何参数, state_dict 与基线
+# 完全一致; PE 为普通 tensor 属性, 不进 state_dict, 通信量零增加.
+
+
+def _pe_block_store_scalars(block: nn.Module, pe_cfg: dict):
+    """把 PAN 标量超参存到残差块上 (避免 pickle 依赖配置类)."""
+    block.pe_way = pe_cfg["pe_way"]
+    block.pe_t = pe_cfg["pe_t"]
+    block.pe_op = pe_cfg["pe_op"]
+    block.pe_alpha = pe_cfg["pe_alpha"]
+    block.pe_ratio = pe_cfg["pe_ratio"]
+
+
+def _pe_conv_mask(num_features: int, pe_cfg: dict):
+    """生成 (1, C, 1, 1) 卷积位置编码掩码 (广播到 (B, C, H, W))."""
+    return build_pe_masks(
+        sizes=[num_features],
+        pe_op=pe_cfg["pe_op"], pe_t=pe_cfg["pe_t"],
+        pe_alpha=pe_cfg["pe_alpha"], pe_ratio=pe_cfg["pe_ratio"],
+    )[0]
+
+
+class _PEBasicBlock(tv_models.resnet.BasicBlock):
+    """PAN 版 torchvision BasicBlock (ResNet18/34), 语义见模块注释.
+
+    用法: 对已有块实例 `block.__class__ = _PEBasicBlock` 后调用
+    `block._attach_pe(pe_cfg)`, 权重与参数名保持不变.
+    """
+
+    def _attach_pe(self, pe_cfg: dict):
+        _pe_block_store_scalars(self, pe_cfg)
+        self.pe1 = _pe_conv_mask(self.bn1.num_features, pe_cfg)
+        self.pe2 = _pe_conv_mask(self.bn2.num_features, pe_cfg)
+        if self.downsample is not None:
+            # downsample = Sequential(conv1x1, BN): PE 加在 BN 输出上 (官方 sc_pe)
+            self.sc_pe = _pe_conv_mask(self.downsample[-1].num_features, pe_cfg)
+
+    def forward(self, x):
+        identity = x
+        out = apply_pe(self.bn1(self.conv1(x)), self.pe1, self.pe_op)
+        out = self.relu(out)
+        out = apply_pe(self.bn2(self.conv2(out)), self.pe2, self.pe_op)
+        if self.downsample is not None:
+            identity = apply_pe(self.downsample(x), self.sc_pe, self.pe_op)
+        out = out + identity
+        out = self.relu(out)
+        return out
+
+
+class _PEBottleneck(tv_models.resnet.Bottleneck):
+    """PAN 版 torchvision Bottleneck (ResNet50/101/152), 语义同 _PEBasicBlock."""
+
+    def _attach_pe(self, pe_cfg: dict):
+        _pe_block_store_scalars(self, pe_cfg)
+        self.pe1 = _pe_conv_mask(self.bn1.num_features, pe_cfg)
+        self.pe2 = _pe_conv_mask(self.bn2.num_features, pe_cfg)
+        self.pe3 = _pe_conv_mask(self.bn3.num_features, pe_cfg)
+        if self.downsample is not None:
+            self.sc_pe = _pe_conv_mask(self.downsample[-1].num_features, pe_cfg)
+
+    def forward(self, x):
+        identity = x
+        out = self.relu(apply_pe(self.bn1(self.conv1(x)), self.pe1, self.pe_op))
+        out = self.relu(apply_pe(self.bn2(self.conv2(out)), self.pe2, self.pe_op))
+        out = apply_pe(self.bn3(self.conv3(out)), self.pe3, self.pe_op)
+        if self.downsample is not None:
+            identity = apply_pe(self.downsample(x), self.sc_pe, self.pe_op)
+        out = out + identity
+        out = self.relu(out)
+        return out
+
+
+class _ResNet8PEBasicBlock(_ResNet8BasicBlock):
+    """PAN 版 ResNet8 基础残差块, 语义同官方 PEBasicBlock.
+
+    ResNet8 的 shortcut 为 nn.Sequential (恒等时为空 Sequential),
+    故仅当 len(self.shortcut) > 0 时注入 sc_pe.
+    """
+
+    def _attach_pe(self, pe_cfg: dict):
+        _pe_block_store_scalars(self, pe_cfg)
+        self.pe1 = _pe_conv_mask(self.bn1.num_features, pe_cfg)
+        self.pe2 = _pe_conv_mask(self.bn2.num_features, pe_cfg)
+        if len(self.shortcut) > 0:
+            self.sc_pe = _pe_conv_mask(self.shortcut[-1].num_features, pe_cfg)
+
+    def forward(self, x):
+        out = apply_pe(self.bn1(self.conv1(x)), self.pe1, self.pe_op)
+        out = self.relu(out)
+        out = apply_pe(self.bn2(self.conv2(out)), self.pe2, self.pe_op)
+        if len(self.shortcut) > 0:
+            out = out + apply_pe(self.shortcut(x), self.sc_pe, self.pe_op)
+        else:
+            out = out + x
+        out = self.relu(out)
+        return out
+
+
+def _panify_resnet_blocks(model: nn.Module, pe_cfg: dict) -> nn.Module:
+    """把 ResNet 系模型的所有残差块切换为 PAN 变体 (__class__ 切换, 权重不变).
+
+    覆盖 torchvision ResNet (layer1..layer4: BasicBlock/Bottleneck) 与
+    ResNet8 (layer1..layer3: _ResNet8BasicBlock). stem 与输出 fc 不加 PE.
+
+    Args:
+        model: 已构造好的基线模型 (权重/结构保持不变)
+        pe_cfg: PAN 超参 dict (见 PANConfig.to_dict)
+
+    Returns:
+        同一 model 实例 (其残差块已被 PAN 化)
+    """
+    for layer_name in ("layer1", "layer2", "layer3", "layer4"):
+        layer = getattr(model, layer_name, None)
+        if layer is None:
+            continue
+        for block in layer:
+            if isinstance(block, _ResNet8BasicBlock):
+                block.__class__ = _ResNet8PEBasicBlock
+            elif isinstance(block, tv_models.resnet.BasicBlock):
+                block.__class__ = _PEBasicBlock
+            elif isinstance(block, tv_models.resnet.Bottleneck):
+                block.__class__ = _PEBottleneck
+            else:
+                raise TypeError(
+                    f"_panify_resnet_blocks: 不支持的残差块类型 "
+                    f"{type(block).__name__} ({layer_name})")
+            block._attach_pe(pe_cfg)
+    return model
+
+
+# PAN 版 torchvision ResNet 变体名 -> 基础变体名 (后缀 "PAN" 剥离即得)
+_PAN_RESNET_NAMES = ("ResNet18PAN", "ResNet34PAN", "ResNet50PAN",
+                     "ResNet101PAN", "ResNet152PAN")
+
+
 def generate_resnet(num_classes=10, in_channels=3, model_name="ResNet18",
                     image_dim: int = 32):
     """构造 torchvision ResNet (weights=None, 不依赖预训练权重下载).
@@ -601,10 +970,28 @@ def init_model(model_name: str, num_class: int, image_channel: int,
         model = AlexCifarNetPAN(pan_cfg=pan_cfg, num_classes=num_class)
     elif model_name == "LeNet":
         model = LeNet(num_classes=num_class, in_channels=image_channel)
+    elif model_name == "LeNetPAN":
+        model = LeNetPAN(pan_cfg=pan_cfg, num_classes=num_class,
+                         in_channels=image_channel)
+    elif model_name == "MLPPAN":
+        model = MLPPAN(pan_cfg=pan_cfg, num_classes=num_class)
     elif model_name == "CNN":
         model = CNN(num_classes=num_class, in_channels=image_channel)
     elif model_name == "ResNet8":
         model = ResNet8(num_classes=num_class)
+    elif model_name == "ResNet8PAN":
+        # ResNet8 + PAN 残差块 (PE: Conv→BN→PE→ReLU, shortcut 也加)
+        model = _panify_resnet_blocks(
+            ResNet8(num_classes=num_class),
+            _resolve_pan_cfg(pan_cfg).to_dict())
+    elif model_name in _PAN_RESNET_NAMES:
+        # torchvision ResNet18/34/50/101/152 + PAN 残差块 (权重不变)
+        base_name = model_name[:-len("PAN")]
+        model = generate_resnet(num_classes=num_class,
+                                in_channels=image_channel,
+                                model_name=base_name, image_dim=image_dim)
+        model = _panify_resnet_blocks(model,
+                                      _resolve_pan_cfg(pan_cfg).to_dict())
     elif model_name in ("MobileNetV2", "MobileNet"):
         model = MobileNetV2(num_classes=num_class)
     elif model_name in _RESNET_FACTORY:

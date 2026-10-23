@@ -213,7 +213,14 @@ def estimate_compute_time(
     if image_dim is not None and (model_name, image_dim) in MODEL_FLOPS_BY_DIM:
         f_model = MODEL_FLOPS_BY_DIM[(model_name, image_dim)]
     else:
-        f_model = MODEL_FLOPS.get(model_name, 1e8)
+        f_model = MODEL_FLOPS.get(model_name)
+        if f_model is None:
+            # PAN 变体 (如 ResNet8PAN): 位置编码仅为通道维 broadcast 加/乘,
+            # 计算量与基线相同 (见上方 AlexCifarNetPAN 注释口径), 查找时
+            # 剥离 "PAN" 后缀回落基线数值, 避免误用 1e8 默认值.
+            base_name = (model_name[:-3]
+                         if model_name.endswith("PAN") else model_name)
+            f_model = MODEL_FLOPS.get(base_name, 1e8)
     f_i = DEVICE_FREQUENCY.get(compute_level, DEVICE_FREQUENCY["Medium"])
     effective_capacity = f_i * heterogeneity_factor
     if effective_capacity <= 0:

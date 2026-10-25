@@ -141,10 +141,12 @@ analysis:
 #   "dimat" : DIMAT 去中心化迭代合并-训练 (CVPR 2024) — 合并轮用激活匹配将邻域
 #             模型对齐到锚点排列后加权合并, 非合并轮跳过聚合; 参数全部在
 #             config/config_dimat.yaml 中; 宿主算法仅 dfedavg/dsgd
-#   "tna"   : 固定神经元锚点 (预留枚举, 尚未实现; 启用时启动报错并提示实现文档)
+#   "tna"   : TNA-PFN 训练时神经元对齐 + 固定神经元锚点 (TPAMI 2026, Li et al.),
+#             不修改模型结构、不加通信字节; 细节参数见 config/config_tna.yaml;
+#             内部实现模块为 src/fedpfn/ (FedPFN 命名); 与四种 algorithm 正交可组合
 # 解析规则 (详见 src/config_loader.py::resolve_method):
-#   1) method.name 取值合法即生效; dimat/tna 识别为合法枚举但启动时抛
-#      NotImplementedError (不会静默退化为 none);
+#   1) method.name 取值合法即生效; dimat/tna 为已完整实现的方法, 直接加载其
+#      细节参数 (config/config_dimat.yaml / config/config_tna.yaml) 并生效;
 #   2) method.name 缺省或为 "none" 时回退旧开关推断 (pan.enabled /
 #      subset_construct.enabled, 二者同开视为配置冲突);
 #   3) 各方法的细节参数一律放在各自的 config/config_<name>.yaml 中, 不堆在本文件.

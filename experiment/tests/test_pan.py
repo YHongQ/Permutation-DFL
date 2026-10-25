@@ -70,10 +70,21 @@ def _assert_degenerate_equivalent(baseline, pan_model, x):
 # ======================================================================
 
 def test_valid_method_names():
-    """method.name 枚举为五值; tna 有实现文档提示 (dimat 已实现, 见 test_dimat)."""
+    """method.name 枚举为五值; tna 已实现 (不在 UNIMPLEMENTED_METHOD_DOCS 中)."""
     assert VALID_METHOD_NAMES == ("none", "pan", "subset", "dimat", "tna")
-    assert set(UNIMPLEMENTED_METHOD_DOCS) == {"tna"}
-    assert UNIMPLEMENTED_METHOD_DOCS["tna"].endswith(".md")
+    assert "tna" not in UNIMPLEMENTED_METHOD_DOCS, \
+        "tna 已实现 (见 src/fedpfn/), 不应再列为预留方法"
+
+
+def test_tna_implemented_and_resolves():
+    """tna 已实现: 正常解析并加载参数, 不再抛预留错误."""
+    cfg = {"method": {"name": "tna"}, "system": {"model": "AlexCifarNet"}}
+    result = resolve_method(cfg)
+    assert result == "tna"
+    assert cfg["tna"]["enabled"] is True
+    params = cfg["tna"]["params"]
+    assert params["variant"] == "fedpfn"
+    assert params["rho"] == 0.4
 
 
 def test_config_default_only_method_section():
@@ -102,17 +113,20 @@ def test_resolve_method_default_is_none():
     assert resolve_method(cfg) == "none"
 
 
-def test_resolve_method_tna_reserved():
-    """tna: 合法枚举但明确抛 NotImplementedError (不静默退化基线).
+def test_resolve_method_tna_implemented():
+    """tna 已完整实现: 正常解析为 'tna' 并加载 config_tna.yaml 参数.
 
-    注: dimat 已完整实现 (见 tests/test_dimat.py), 不再抛预留错误.
+    注: dimat 已完整实现 (见 tests/test_dimat.py), tna 也已实现
+    (见 tests/test_fedpfn.py 与 src/fedpfn/).
     """
     cfg = {"method": {"name": "tna"}, "system": {"model": "AlexCifarNet"}}
-    try:
-        resolve_method(cfg)
-        raise AssertionError("tna 应抛 NotImplementedError")
-    except NotImplementedError as e:
-        assert UNIMPLEMENTED_METHOD_DOCS["tna"] in str(e)
+    result = resolve_method(cfg)
+    assert result == "tna"
+    assert cfg["tna"]["enabled"] is True
+    params = cfg["tna"]["params"]
+    assert params["variant"] == "fedpfn"
+    assert params["rho"] == 0.4
+    assert params["delta_t"] == 500.0
 
 
 def test_resolve_method_invalid_name():

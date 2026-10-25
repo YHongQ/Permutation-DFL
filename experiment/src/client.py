@@ -28,6 +28,7 @@ from src.time_estimator import (
     get_device_frequency, get_model_size_bytes, HETEROGENEITY_RANGE,
 )
 from src.utils import Set_ClientName, assign_dataset
+from src.fedpfn import apply_gradient_mask
 from typing import List, Optional, Tuple
 
 
@@ -64,6 +65,20 @@ class AsyncDFLClient:
         self._dimat_probe = None        # 合并轮探针 (BN 重校准传递用, 用后释放)
         # 全局随机种子 (探针确定性与 random 锚点播种用; init_seed 缺省 0)
         self._i_seed = int(init_seed if init_seed is not None else 0)
+
+        # TNA-PFN (FedPFN): 训练时神经元对齐 + 固定神经元锚点 (可选, 由 config 的
+        # tna 段自动注入; 通过 method.name: "tna" 开启, 细节参数来自
+        # config/config_tna.yaml). 作用于梯度层: 训练循环内 loss.backward() 后
+        # 对 .grad 做 Hadamard 掩码; 掩码版本由仿真虚拟时间驱动, 不改模型结构、
+        # 不进 state_dict、不增加通信字节.
+        fedpfn_node = config.get("tna") or {}
+        self._fedpfn_enabled = bool(fedpfn_node.get("enabled", False))
+        self._fedpfn_cfg: Optional[dict] = (
+            fedpfn_node.get("params") if self._fedpfn_enabled else None)
+        self._mask_scheduler = None       # set_fedpfn_config 时构建
+        self._current_sim_time = 0.0      # 由模拟器在 TRAIN_START 前同步
+        self._fedpfn_base_mask = None
+        self._fedpfn_active_mask_for_batch = None
 
         # 独立 init_seed（DFL 标准设定: 各客户端初始权重不同）
         if init_seed is not None:
@@ -233,6 +248,10 @@ class AsyncDFLClient:
         # PAN: 启用时补齐日志 (模型已在初始化时按 pan_cfg 构建)
         if self._pan_enabled and self._pan_cfg is not None:
             self.set_pan_config(self._pan_cfg, enabled=True)
+
+        # TNA-PFN (FedPFN): 启用时构建 MaskScheduler (掩码版本由虚拟时间驱动)
+        if self._fedpfn_enabled and self._fedpfn_cfg is not None:
+            self.set_fedpfn_config(self._fedpfn_cfg, enabled=True)
 
     # ---------- 数据加载 ----------
     def load_trainset(self, trainset):
@@ -496,6 +515,60 @@ class AsyncDFLClient:
             extra={"tag": "PAN配置"},
         )
 
+    def set_fedpfn_config(self, fedpfn_cfg: dict, enabled: bool):
+        """设置 TNA-PFN (FedPFN) 配置 (由 config 的 tna 段自动注入, carry 亦可显式调用).
+
+        FedPFN 作用于梯度层: 训练循环中 loss.backward() 之后对 .grad 做
+        Hadamard 掩码 (w ← w - η·(m⊙g)). 掩码版本由虚拟时间驱动, 不改模型
+        结构、不加通信字节; 掩码 (i_seed, 虚拟时间) 确定性导出, 断点恢复后自动一致.
+        """
+        from src.fedpfn import (MaskScheduler, select_maskable_params,
+                                generate_mask_magnitude)
+
+        self._fedpfn_enabled = enabled
+        self._fedpfn_cfg = fedpfn_cfg if enabled else None
+        if not enabled:
+            self._mask_scheduler = None
+            return
+
+        shapes = select_maskable_params(
+            self._model, self._fedpfn_cfg.get("mask_bias", False),
+            tuple(self._fedpfn_cfg.get("exclude_patterns", ["bn", "norm"])))
+        mag_mask = None
+        if self._fedpfn_cfg.get("anchor", "random") == "magnitude":
+            mag_mask = generate_mask_magnitude(
+                self._model, self._fedpfn_cfg.get("rho", 0.4), shapes)
+        self._mask_scheduler = MaskScheduler(
+            seed=self._i_seed + self._fedpfn_cfg.get("mask_seed_offset", 1000003),
+            rho=self._fedpfn_cfg.get("rho", 0.4),
+            delta_t=self._fedpfn_cfg.get("delta_t", 500.0),
+            param_shapes=shapes,
+            anchor=self._fedpfn_cfg.get("anchor", "random"),
+            magnitude_mask=mag_mask)
+        self.logger.info(
+            f"TNA-PFN (FedPFN) 已启用 | "
+            f"variant={self._fedpfn_cfg.get('variant', 'fedpfn')} | "
+            f"rho={self._fedpfn_cfg.get('rho', 0.4)} | "
+            f"delta_t={self._fedpfn_cfg.get('delta_t', 500.0)} | "
+            f"anchor={self._fedpfn_cfg.get('anchor', 'random')} | "
+            f"掩码参数数={sum(int(np.prod(s)) for s in shapes.values())}",
+            extra={"tag": "TNA-PFN配置"},
+        )
+
+    def _fedpfn_active_mask(self, ep: int, local_epochs: int):
+        """本轮训练第 ep 个 epoch 使用的梯度掩码 (FedPNU 前半 m / 后半 1-m)."""
+        if self._fedpfn_base_mask is None:
+            return None
+        mask_dict = self._fedpfn_base_mask
+        if (self._fedpfn_cfg is not None
+                and self._fedpfn_cfg.get("variant") == "fedpnu"
+                and ep >= local_epochs // 2):
+            active = self._mask_scheduler.reverse_mask(mask_dict)
+        else:
+            active = mask_dict
+        self._fedpfn_active_mask_for_batch = active
+        return active
+
     def set_dimat_config(self, dimat_cfg: dict, enabled: bool):
         """设置 DIMAT 配置 (可选, 由 config 的 dimat 段自动注入, carry 亦可显式调用).
 
@@ -574,6 +647,10 @@ class AsyncDFLClient:
         out = self._model(x)
         loss = loss_fn(out, y)
         loss.backward()
+
+        # TNA-PFN (FedPFN): 仅对下降步梯度施加掩码 (上升步梯度用于计算扰动, 不约束)
+        if getattr(self, "_fedpfn_active_mask_for_batch", None) is not None:
+            apply_gradient_mask(self._model, self._fedpfn_active_mask_for_batch)
 
         # 4. 使用扰动点的梯度更新原始权重 w
         self._sam_minimizer.descent_step()
@@ -1221,6 +1298,14 @@ class AsyncDFLClient:
         # 子集构造/原型计算内部会 model.cpu(), 训练前需重新移到 device
         self._model.to(self._device)
 
+        # ===== TNA-PFN (FedPFN): 取本轮掩码并锁定 =====
+        # 掩码版本由当前虚拟时间驱动; 一轮本地训练 (E 个 epoch) 内版本锁定.
+        self._fedpfn_base_mask = None
+        self._fedpfn_active_mask_for_batch = None
+        if self._mask_scheduler is not None:
+            self._fedpfn_base_mask = self._mask_scheduler.mask_at(
+                self._current_sim_time)
+
         if use_subset and subset_dataset is not None:
             # 子集训练: 仅真实样本, 完整网络前向
             loader = DataLoader(
@@ -1228,6 +1313,7 @@ class AsyncDFLClient:
                 collate_fn=lambda batch: collate_subset(batch, self._trainset, self._device),
                 num_workers=0)
             for ep in range(local_epochs):
+                active_mask = self._fedpfn_active_mask(ep, local_epochs)
                 for real_x, real_y in loader:
                     # BatchNorm 训练模式要求每通道 >1 个值: 跳过不足 2 样本的尾批
                     # (子集大小 D(t) 满足 D≡1 (mod batch_size) 时尾批恰为 1 样本;
@@ -1247,6 +1333,8 @@ class AsyncDFLClient:
                         loss = loss_fn(out, real_y)
                         epoch_losses.append(loss.item())
                         loss.backward()
+                        if active_mask is not None:
+                            apply_gradient_mask(self._model, active_mask)
                         self._optimizer.step()
         else:
             # 全量训练 (t=0 或 t>=T, 原逻辑)
@@ -1255,6 +1343,7 @@ class AsyncDFLClient:
                 self._trainset, batch_size=self._batch_size, shuffle=True,
             )
             for ep in range(local_epochs):
+                active_mask = self._fedpfn_active_mask(ep, local_epochs)
                 for x, y in loader:
                     x, y = x.to(self._device), y.to(self._device)
                     # BatchNorm 训练模式要求每通道 >1 个值: 跳过不足 2 样本的尾批
@@ -1274,6 +1363,8 @@ class AsyncDFLClient:
                         loss = loss_fn(out, y.long())
                         epoch_losses.append(loss.item())
                         loss.backward()
+                        if active_mask is not None:
+                            apply_gradient_mask(self._model, active_mask)
                         self._optimizer.step()
 
         avg = float(np.mean(epoch_losses)) if epoch_losses else 0.0

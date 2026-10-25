@@ -173,15 +173,15 @@ def test_resolve_method_legacy_three_way_conflict():
     assert resolve_method(cfg) == "dimat"
 
 
-def test_resolve_method_tna_still_reserved():
-    """tna 仍为预留枚举: NotImplementedError (dimat 已实现不受影响)."""
-    cfg = {"method": {"name": "tna"}, "system": {"model": "ResNet8"},
-           "algorithm": "dfedavg"}
-    try:
-        resolve_method(cfg)
-        raise AssertionError("tna 应抛 NotImplementedError")
-    except NotImplementedError:
-        pass
+def test_resolve_method_tna_implemented():
+    """tna 已完整实现 (TNA-PFN / FedPFN): 正常解析不报错.
+
+    TNA-PFN 实现见 src/fedpfn/ 与 TNA-PFN_DFL_Implementation.md.
+    """
+    cfg = {"method": {"name": "tna"}, "system": {"model": "AlexCifarNet"}}
+    result = resolve_method(cfg)
+    assert result == "tna"
+    assert cfg["tna"]["enabled"] is True
 
 
 # ======================================================================

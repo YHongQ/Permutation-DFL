@@ -275,6 +275,26 @@ class AsyncDFLSimulator:
                     extra={"tag": "算法选择"},
                 )
 
+        # TNA-PFN (FedPFN) 训练时神经元对齐 + 固定神经元锚点 (可选, 与 PAN/子集/DIMAT 互斥)
+        # 细节参数由 config/config_tna.yaml 自动导入 (见 resolve_method),
+        # 此处只负责输出摘要并把配置随结果导出
+        self._tna_enabled = bool(self.config.get("tna", {}).get("enabled", False))
+        self._tna_cfg = (self.config.get("tna", {}).get("params")
+                         if self._tna_enabled else None)
+        if self._tna_enabled and self._tna_cfg is not None:
+            from src.fedpfn import FedPFNConfig
+            tna_out = os.path.join(self.result_dir, "config_tna.yaml")
+            FedPFNConfig.from_dict(self._tna_cfg).save_yaml(tna_out)
+            self.carry_logger.info(
+                f"方法: TNA-PFN (训练时神经元对齐+固定神经元锚点) | "
+                f"variant={self._tna_cfg.get('variant')} | "
+                f"rho={self._tna_cfg.get('rho')} | "
+                f"delta_t={self._tna_cfg.get('delta_t')} | "
+                f"anchor={self._tna_cfg.get('anchor')} | "
+                f"配置已输出到 {tna_out}",
+                extra={"tag": "算法选择"},
+            )
+
         # 客户端
         self._init_clients()
         level_dist = {lv: self._client_levels.count(lv) for lv in ["Low", "Medium", "High"]}
@@ -532,6 +552,11 @@ class AsyncDFLSimulator:
             if self._dimat_enabled and self._dimat_cfg is not None:
                 client.set_dimat_config(self._dimat_cfg, enabled=True)
 
+            # TNA-PFN (FedPFN): 显式注入配置 (客户端初始化时已读取同一份参数;
+            # 此处调用不重建模型, 仅用于校验与日志)
+            if self._tna_enabled and self._tna_cfg is not None:
+                client.set_fedpfn_config(self._tna_cfg, enabled=True)
+
             if not self.test_mode:
                 name = Set_ClientName(i)
                 client.load_trainset(self.partition[name])
@@ -742,6 +767,10 @@ class AsyncDFLSimulator:
                 )
         else:
             train_time = client.simulate_train_time()
+
+        # TNA-PFN (FedPFN): 同步当前虚拟时间, 客户端据此取本轮掩码版本
+        if getattr(client, "_fedpfn_enabled", False):
+            client._current_sim_time = event.time
 
         if self._dspodfl_enabled:
             # DSpodFL: 训练并返回梯度
@@ -1071,6 +1100,8 @@ class AsyncDFLSimulator:
             "pan_cfg": self._pan_cfg if self._pan_enabled else None,
             "dimat_enabled": self._dimat_enabled,
             "dimat_cfg": self._dimat_cfg if self._dimat_enabled else None,
+            "tna_enabled": self._tna_enabled,
+            "tna_cfg": self._tna_cfg if self._tna_enabled else None,
             "sam_cfg": self._sam_cfg if self._algorithm == "dfedsam" else None,
             "dspodfl_enabled": self._dspodfl_enabled,
             "dspodfl_cfg": self._dspodfl_cfg if self._dspodfl_enabled else None,

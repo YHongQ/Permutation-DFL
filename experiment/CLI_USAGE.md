@@ -92,3 +92,26 @@ python run_cifar100_mobilenetv2.py --num-round 500 --lr 0.05 --method-name subse
 - **根分区已满**：`TMPDIR` 必须指向 `/mnt` 下目录（如上），否则临时文件写不进去；
 - `DFL_MAILBOX_KEEP_FILES=1`：mailbox 磁盘缓存不自动删除（运行环境有批量删除保护），缓存位于各结果目录的 `cache/` 下，事后需手动清理；
 - 结果保存在 `experiment/results/<数据集>_<模型>_<算法>_<方法>_<时间戳>/`，其中 `config.yaml` 为本次运行的完整配置副本（含命令行覆盖值）。
+
+## 6. DIMAT 对齐目标模式 (align_target)
+
+合并轮上每个客户端从候选集 `{本地模型 ∪ 有效邻居}` 中选一个**锚点**，其余模型经
+`LayerwiseActivationAligner`（Git-Re-Basin 逐层匈牙利对齐，已修复置换方向使合并落回
+锚点空间）对齐到锚点排列空间后，再按样本数加权平均。锚点选取由 `config_dimat.yaml`
+的 `align_target` 切换（统一接口 `src/aligners/target_selector.AnchorSelector`）：
+
+| 模式 | 锚点确定逻辑 | 相对差异 / 适用 |
+|------|-------------|----------------|
+| `local`（论文默认） | 恒为本地模型 | 实现简单；本地排列差（non-IID 偏斜）时邻域被拖入局部最优 |
+| `random` | 从 `{本地 ∪ 邻居}` 均匀随机选一（种子 `i_seed*100003+local_round` 可复现） | 锚点轮换跳出局部最优；纯随机、质量无偏 |
+| `medoid`（**新增**） | 激活空间几何中位数：选与各候选"对齐代价"总和最小的候选 | 仅用无标签探针激活，确定性、最代表/最无偏；某邻居比本地更"居中"时自动选其为锚，避免 `local` 垄断与 `random` 噪声。代价 O(deg²) 次 LAP 粗选 |
+| `bfs`（**新增**） | 以（配置指定或样本最多的）全局根节点为锚 | 需调用方在 `align_for_merge` 传入 `client_id`/`neighbor_ids`/`sample_counts`；根不可达（稀疏拓扑）时优雅回退本地。DFL 主线另以 `BFSTreeAligner` 实现完整 BFS 树（各节点对齐到父节点），二者互斥 |
+
+**新增配置参数**：`bfs_root_node`（int，默认 `-1`）仅 `align_target=bfs` 时生效；
+为 `-1` 时由样本数量最多的节点自动构造根节点。
+
+**推送后对齐场景规则**：客户端收到推送/拉取的邻居模型后，与本地模型构成候选集；
+`medoid` 对各候选一次性提取探针激活 → 两两 LAP 代价 → 取总代价最小者索引
+（本地映射为 `-1`、否则为邻居下标）作锚点，其余模型沿用 `LayerwiseActivationAligner`
+对齐到该锚点后加权平均。`bfs` 则直接将上述根节点选为锚点。
+

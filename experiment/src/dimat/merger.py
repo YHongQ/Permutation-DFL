@@ -1,23 +1,30 @@
 # src/dimat/merger.py
 """DIMAT 合并器: 激活匹配对齐 + 加权合并 (复用 src/aligners).
 
-对齐目标 (align_target) 两种模式, 匹配计算量恒为 deg 次对齐
-(deg = 有效邻居数):
+对齐目标 (align_target) 由 src/aligners/target_selector 统一分发, 匹配
+计算量恒为 deg 次对齐 (deg = 有效邻居数):
   · "local":  论文默认, 邻居 (source) → 本地 (target), 本地为锚点.
   · "random": 从 {本地 ∪ 邻居} 随机选一锚点 (i_seed+轮次播种可复现),
               其余模型 (含本地) 全部对齐到锚点 —— 锚点随机轮换,
               避免本地差排列长期垄断导致的局部最优, 不依赖 BFS 拓扑假设.
+  · "medoid": 共识中位数 —— 选与各候选对齐代价总和最小的候选作锚点
+              (激活空间几何中位数, 仅用无标签探针, 确定性/最代表),
+              见 target_selector.MedoidSelector.
+  · "bfs":    以 (配置指定或样本最多的) 全局根节点为锚点, 需提供
+              client_id / neighbor_ids / sample_counts 上下文, 见
+              target_selector.BFSSelector (DFL 主线另以 BFSTreeAligner 实现).
 
 对齐原语为 src/aligners/activation_matcher.py::LayerwiseActivationAligner
 (等维匈牙利 / 异维 Sinkhorn, 禁止跨层), DIMAT 零改动复用.
 """
 
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 
 from src.aligners.activation_matcher import LayerwiseActivationAligner
+from src.aligners.target_selector import build_anchor_selector
 
 
 class DimatMerger:
@@ -92,7 +99,10 @@ class DimatMerger:
                         neighbor_models: List[nn.Module],
                         probe_input: torch.Tensor,
                         local_round: int, i_seed: int,
-                        logger=None
+                        logger=None,
+                        client_id: Optional[int] = None,
+                        neighbor_ids: Optional[List[int]] = None,
+                        sample_counts: Optional[Dict[int, int]] = None
                         ) -> Tuple[nn.Module, List[nn.Module], int]:
         """确定锚点并将其余模型对齐到锚点排列空间.
 
@@ -104,6 +114,9 @@ class DimatMerger:
             local_round: 本地通信轮 (random 锚点播种用)
             i_seed: 全局随机种子 (random 锚点播种用)
             logger: 客户端 logger (可选)
+            client_id: 本客户端 ID (bfs 锚点映射根节点用, 可选)
+            neighbor_ids: 与 neighbor_models 平行的邻居客户端 ID 列表 (bfs 用)
+            sample_counts: {client_id: 训练集大小} (bfs 缺省根时取样本最多者用)
 
         Returns:
             anchor_model:   锚点模型 (不改动; 参与后续加权平均)
@@ -111,21 +124,21 @@ class DimatMerger:
                             "邻居 (除锚) 按原序 + 本地 (末位, 仅当锚为邻居时)"
             anchor_idx:     锚点索引 (-1=本地, >=0=邻居下标), 供加权时重组权重
 
-        计算量: 恰好 deg 次逐层 LAP (deg=有效邻居数), 两种模式相同 (文档 §1.7).
+        计算量: 恰好 deg 次逐层 LAP (deg=有效邻居数), 各模式相同 (文档 §1.7).
         """
         n_nb = len(neighbor_models)
         if n_nb == 0:
             # 无邻居: 无对齐可做 (dfed_avg 已在信箱读取处提前返回, 此为防御)
             return local_model, [], -1
 
-        # ---- Step 1: 选锚点 ----
-        if self.cfg.align_target == "random":
-            # 候选池 = [本地(-1)] + [邻居 0..n_nb-1], 共 n_nb+1 个
-            # 播种与客户端 ID 无关: 同种子同轮次重跑结果一致 (文档 §9)
-            g = torch.Generator().manual_seed(int(i_seed) * 100003 + int(local_round))
-            anchor_idx = int(torch.randint(-1, n_nb, (1,), generator=g).item())
-        else:  # "local" (论文默认)
-            anchor_idx = -1
+        # ---- Step 1: 选锚点 (统一接口分发) ----
+        # random 种子语义保持历史一致: rng_state = i_seed*100003 + local_round
+        selector = build_anchor_selector(self.cfg, self.device)
+        anchor_idx = selector.select(
+            local_model, neighbor_models, probe_input,
+            rng_state=int(i_seed) * 100003 + int(local_round),
+            client_id=client_id, neighbor_ids=neighbor_ids,
+            sample_counts=sample_counts, logger=logger)
         anchor_model = (local_model if anchor_idx == -1
                         else neighbor_models[anchor_idx])
 

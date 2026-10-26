@@ -1,27 +1,30 @@
 #!/usr/bin/env python
 # plot_compare.py
-"""对比两个实验输出的「时间-平均准确率」折线图.
+"""对比任意数量实验输出的「时间-平均准确率」折线图.
 
 用法:
-    python plot_compare.py <result_dir_A> <result_dir_B> [-o output.png]
+    python plot_compare.py <result_dir> [<result_dir> ...] [-o output.png]
 
 说明:
-    - 两个实验输出目录的传入顺序任意 (A/B 仅作图例标识, 不假定谁是基线);
+    - 接受 1 到 n 个实验输出目录 (n>=1), 传入顺序任意;
     - 从各自 CarryLog/client_metrics.xlsx 的准确率表单中读取
       时间列 (Time) 与平均准确率列 (AvgAccuracy);
-    - 两条曲线绘制在同一张图中对比;
-    - 图例置于图右侧 (图外布局), 说明两次实验的数据集/模型/算法/方法层,
-      以及两者配置参数的差异项; 图与图例中所有文字均为英文;
+    - 所有曲线绘制在同一张图中对比, 按时间轴对齐 (各曲线保持各自原始
+      时间序列, 不做重采样/插值, 故不会引入数据错位或遗漏);
+    - 图例置于图右侧 (图外布局), 说明每个实验的数据集/模型/算法/方法层,
+      以及配置参数的差异项; 图与图例中所有文字均为英文;
     - 依据图例行数自适应预留右侧空间, 避免图例遮挡曲线图.
 
 示例:
     python plot_compare.py \
         results/CIFAR10_AlexCifarNet_dfedavg_none_20261017_101959 \
-        results/CIFAR10_AlexCifarNet_dsgd_none_20261017_185843
+        results/CIFAR10_AlexCifarNet_dsgd_none_20261017_185843 \
+        results/CIFAR10_AlexCifarNet_dspodfl_none_20261017_200000
 """
 
 import os
 import argparse
+from itertools import cycle
 
 import yaml
 import pandas as pd
@@ -32,9 +35,11 @@ import matplotlib.pyplot as plt
 CARRY_SUBDIR = "CarryLog"
 METRICS_FILENAME = "client_metrics.xlsx"
 
-# 两次实验的曲线配色 (与 src/record.py 保持一致)
-COLOR_A = "#2E86AB"
-COLOR_B = "#D35400"
+# 曲线配色循环: 起始两个颜色与 src/record.py 保持一致
+PALETTE = ["#2E86AB", "#D35400", "#7B2D8B", "#2E8B57",
+           "#C0392B", "#1F6F8B", "#8D6E63", "#4B0082"]
+# 超出配色数量的曲线复用配色, 但改用不同线型以继续区分
+LINESTYLES = ["-", "--", "-.", ":"]
 
 # 图例中最多展示的配置差异项数量 (超出部分折叠为 "... and N more")
 MAX_DIFF_ITEMS = 20
@@ -43,14 +48,13 @@ MAX_DIFF_ITEMS = 20
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Compare average test accuracy over simulation time "
-                    "between two experiment result directories.")
-    parser.add_argument("dir_a", type=str,
-                        help="Path to the first experiment result directory")
-    parser.add_argument("dir_b", type=str,
-                        help="Path to the second experiment result directory")
+                    "across one or more experiment result directories.")
+    parser.add_argument("dirs", type=str, nargs="+", metavar="result_dir",
+                        help="Path(s) to the experiment result directory(ies); "
+                             "pass at least one, order is arbitrary")
     parser.add_argument("-o", "--output", type=str, default=None,
                         help="Output image path "
-                             "(default: <common parent>/compare_<A>_vs_<B>.png)")
+                             "(default: <common parent>/compare_<N>runs.png)")
     parser.add_argument("--dpi", type=int, default=150,
                         help="Output image DPI (default: 150)")
     return parser.parse_args()
@@ -114,15 +118,17 @@ def _fmt_value(v) -> str:
     return str(v)
 
 
-def config_diffs(cfg_a: dict, cfg_b: dict) -> list:
-    """返回两次实验配置的差异项 [(dotted_key, value_a, value_b), ...] (按键名排序)."""
-    flat_a, flat_b = flatten_config(cfg_a), flatten_config(cfg_b)
+def config_diffs(cfgs: list) -> list:
+    """返回各实验配置的差异项 [(dotted_key, [v_run0, v_run1, ...]), ...] (按键名排序).
+
+    每个差异项的取值列表按传入目录顺序给出; 值不全相同的键才算差异项。
+    """
+    flats = [flatten_config(c) for c in cfgs]
     diffs = []
-    for key in sorted(set(flat_a) | set(flat_b)):
-        va = flat_a.get(key, "<missing>")
-        vb = flat_b.get(key, "<missing>")
-        if va != vb:
-            diffs.append((key, va, vb))
+    for key in sorted(set().union(*[set(f) for f in flats])):
+        vals = [f.get(key, "<missing>") for f in flats]
+        if len({repr(v) for v in vals}) > 1:
+            diffs.append((key, vals))
     return diffs
 
 
@@ -199,9 +205,26 @@ def load_avg_accuracy(result_dir: str):
     return out["time"].tolist(), out["acc"].tolist()
 
 
-def build_labels(name_a: str, name_b: str,
-                 sum_a: dict, sum_b: dict, diffs: list):
-    """构造图例文本: 两次实验概要 + 配置差异项 (全英文)."""
+def _run_tags(n: int) -> list:
+    """生成实验标签序号: 1..26 -> A..Z, 之后回绕为 AA, AB, ..."""
+    tags = []
+    for i in range(1, n + 1):
+        tag = ""
+        x = i
+        while x > 0:
+            x, rem = divmod(x - 1, 26)
+            tag = chr(ord("A") + rem) + tag
+        tags.append(tag)
+    return tags
+
+
+def build_labels(names: list, sums: list, diffs: list) -> tuple:
+    """构造图例文本: 各实验概要 + 配置差异项 (全英文).
+
+    返回: (run_labels, diff_label); run_labels[i] 对应第 i 个目录。
+    """
+    tags = _run_tags(len(names))
+
     def _run_label(tag, name, s):
         return (f"Run {tag}: {name}\n"
                 f"  Dataset: {s['dataset']}\n"
@@ -209,45 +232,59 @@ def build_labels(name_a: str, name_b: str,
                 f"  Algorithm: {s['algorithm']}\n"
                 f"  Method: {s['method']}")
 
-    label_a = _run_label("A", name_a, sum_a)
-    label_b = _run_label("B", name_b, sum_b)
+    run_labels = [_run_label(t, nm, s) for t, nm, s in zip(tags, names, sums)]
 
-    lines = ["Config Differences (A vs B):"]
+    order = "[" + ", ".join(tags) + "]"
+    lines = [f"Config Differences (order {order}):"]
     if diffs:
-        for key, va, vb in diffs[:MAX_DIFF_ITEMS]:
-            lines.append(f"  {key}: {_fmt_value(va)} vs {_fmt_value(vb)}")
+        for key, vals in diffs[:MAX_DIFF_ITEMS]:
+            shown = " | ".join(f"{t}={_fmt_value(v)}"
+                               for t, v in zip(tags, vals))
+            lines.append(f"  {key}: {shown}")
         if len(diffs) > MAX_DIFF_ITEMS:
             lines.append(f"  ... and {len(diffs) - MAX_DIFF_ITEMS} more item(s)")
     else:
         lines.append("  (none)")
-    label_diff = "\n".join(lines)
-    return label_a, label_b, label_diff
+    return run_labels, "\n".join(lines)
 
 
 def main():
     args = parse_args()
-    dir_a = os.path.abspath(args.dir_a)
-    dir_b = os.path.abspath(args.dir_b)
-    for d in (dir_a, dir_b):
+    dirs = [os.path.abspath(d) for d in args.dirs]
+    seen = set()
+    for d in dirs:
         if not os.path.isdir(d):
             raise SystemExit(f"Directory not found: {d}")
+        real = os.path.realpath(d)
+        if real in seen:
+            raise SystemExit(f"Duplicate result directory passed: {d}")
+        seen.add(real)
 
-    cfg_a = load_run_config(dir_a)
-    cfg_b = load_run_config(dir_b)
-    sum_a, sum_b = run_summary(cfg_a), run_summary(cfg_b)
-    diffs = config_diffs(cfg_a, cfg_b)
+    # 目录名去重 (不区分大小写), 避免同名目录导致图例文字完全一致
+    tags = _run_tags(len(dirs))
+    name_count = {}
+    names = []
+    for d in dirs:
+        base = os.path.basename(os.path.normpath(d))
+        n = name_count.get(base.lower(), 0)
+        name_count[base.lower()] = n + 1
+        names.append(base if n == 0 else f"{base} (#{n + 1})")
+    cfgs = [load_run_config(d) for d in dirs]
+    sums = [run_summary(c) for c in cfgs]
+    diffs = config_diffs(cfgs)
 
-    time_a, acc_a = load_avg_accuracy(dir_a)
-    time_b, acc_b = load_avg_accuracy(dir_b)
+    series = [load_avg_accuracy(d) for d in dirs]
 
-    name_a = os.path.basename(os.path.normpath(dir_a))
-    name_b = os.path.basename(os.path.normpath(dir_b))
-    label_a, label_b, label_diff = build_labels(name_a, name_b, sum_a, sum_b, diffs)
+    run_labels, label_diff = build_labels(names, sums, diffs)
 
-    # --- 绘图 ---
+    # --- 绘图: 每条曲线保持各自原始时间序列, 不做重采样/插值 ---
     fig, ax = plt.subplots(figsize=(13, 6.5))
-    ax.plot(time_a, acc_a, color=COLOR_A, linewidth=1.8, label=label_a)
-    ax.plot(time_b, acc_b, color=COLOR_B, linewidth=1.8, label=label_b)
+    colors = cycle(PALETTE)
+    styles = cycle(LINESTYLES)
+    for tag, (times, accs), label in zip(tags, series, run_labels):
+        ax.plot(times, accs,
+                color=next(colors), linestyle=next(styles),
+                linewidth=1.8, label=label)
     ax.set_xlabel("Simulation Time (s)", fontsize=12)
     ax.set_ylabel("Average Test Accuracy", fontsize=12)
     ax.set_title("Average Test Accuracy over Simulation Time", fontsize=14)
@@ -255,7 +292,7 @@ def main():
 
     # --- 图例置于图右侧 (图外布局) ---
     # 依据最长图例行估算所需宽度, 自适应预留右侧空间, 避免遮挡曲线图
-    legend_lines = (label_a + "\n" + label_b + "\n" + label_diff).split("\n")
+    legend_lines = ("\n".join(run_labels) + "\n" + label_diff).split("\n")
     max_chars = max(len(line) for line in legend_lines)
     fig_w = fig.get_size_inches()[0]
     legend_w_in = max_chars * 0.062 + 0.4  # fontsize 8 时每字符约 0.062 英寸
@@ -263,11 +300,12 @@ def main():
     fig.subplots_adjust(left=0.07, right=right, top=0.93, bottom=0.10)
 
     handles = [
-        plt.Line2D([], [], color=COLOR_A, linewidth=1.8),
-        plt.Line2D([], [], color=COLOR_B, linewidth=1.8),
-        plt.Line2D([], [], linestyle="none"),  # 差异项无对应曲线
+        plt.Line2D([], [], color=PALETTE[i % len(PALETTE)],
+                   linestyle=LINESTYLES[i % len(LINESTYLES)], linewidth=1.8)
+        for i in range(len(dirs))
     ]
-    fig.legend(handles, [label_a, label_b, label_diff],
+    handles.append(plt.Line2D([], [], linestyle="none"))  # 差异项无对应曲线
+    fig.legend(handles, run_labels + [label_diff],
                loc="center left", bbox_to_anchor=(right + 0.01, 0.5),
                fontsize=8, frameon=True,
                title="Experiment Comparison", title_fontsize=10,
@@ -277,8 +315,10 @@ def main():
     if args.output:
         out_path = os.path.abspath(args.output)
     else:
-        parent = os.path.commonpath([dir_a, dir_b])
-        out_path = os.path.join(parent, f"compare_{name_a}_vs_{name_b}.png")
+        parent = os.path.commonpath(dirs)
+        if parent in dirs:  # 单个目录时 commonpath 即其本身, 输出到上一级
+            parent = os.path.dirname(parent)
+        out_path = os.path.join(parent, f"compare_{len(dirs)}runs.png")
     out_dir = os.path.dirname(out_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
@@ -286,13 +326,13 @@ def main():
     plt.close(fig)
 
     print(f"[plot] Comparison figure saved: {out_path}")
-    print(f"[plot] Run A: {name_a} ({len(time_a)} points, "
-          f"final avg acc = {acc_a[-1]:.4f})")
-    print(f"[plot] Run B: {name_b} ({len(time_b)} points, "
-          f"final avg acc = {acc_b[-1]:.4f})")
+    for tag, name, (times, accs) in zip(tags, names, series):
+        print(f"[plot] Run {tag}: {name} ({len(times)} points, "
+              f"final avg acc = {accs[-1]:.4f})")
     print(f"[plot] Config difference items: {len(diffs)}")
-    for key, va, vb in diffs:
-        print(f"         {key}: {_fmt_value(va)} (A) vs {_fmt_value(vb)} (B)")
+    for key, vals in diffs:
+        shown = " | ".join(f"{t}={_fmt_value(v)}" for t, v in zip(tags, vals))
+        print(f"         {key}: {shown}")
 
 
 if __name__ == "__main__":

@@ -1464,10 +1464,11 @@ class AsyncDFLClient:
           - "total": 使用客户端训练集总大小 N (默认, 原 DFedAvg)
           - "subset": 使用本轮实际训练的子集样本数 D(t) (需子集构造开启, 否则等价于 total)
 
-        DIMAT (method.name="dimat", 可选): 合并调度门控按本地通信轮判定,
-        合并轮上先以激活匹配将邻域模型对齐到锚点排列再加权平均 (替代朴素
-        平均, 见 src/dimat/ 与 DIMAT_DFL_Implementation.md); 非合并轮
-        (warmup/finetune/间隔轮) 跳过聚合直接返回.
+        DIMAT (method.name="dimat", 可选): 合并调度门控按本地通信轮判定.
+        每一轮都执行普通 DFedAvg 聚合 (传输+聚合模型); 仅"置换匹配合并"在
+        合并轮 (每 merge_every 轮, 过 warmup 后) 条件触发 —— 即合并轮用激活
+        匹配将邻域模型对齐到锚点排列后再加权平均, 替代该轮的朴素平均
+        (见 src/dimat/). 例外: 预训练期 warmup_mode="none" 可纯本地跳过聚合.
 
         Returns:
             valid_neighbors: 本轮参与聚合的有效邻居 NeighborInfo 列表
@@ -1480,12 +1481,15 @@ class AsyncDFLClient:
 
         # ===== DIMAT 注入点 A: 合并调度门控 (文档 §3.1) =====
         # 调度单位 = 客户端本地通信轮 (self._communication_round, 与
-        # num_local_epoch 解耦; TRAIN_START 时即当前轮索引, TRAIN_FINISH 后才递增):
-        #   warmup 期 (r < warmup_rounds): warmup_mode="none" 纯本地训练跳过聚合;
+        # num_local_epoch 解耦; TRAIN_START 时即当前轮索引, TRAIN_FINISH 后才递增).
+        # 设计: 每一轮都走下方既有 DFedAvg 朴素聚合 (传输+聚合模型); 仅"置换匹配"
+        # 在合并轮条件触发:
+        #   warmup 期 (r < warmup_rounds):
+        #       warmup_mode="none" 纯本地训练跳过聚合 (论文原始预训练语义);
         #       "aggregate" 走下方既有 DFedAvg 朴素聚合 (不置换);
-        #   收尾微调期 (r >= num_round - finetune_rounds): 跳过聚合;
-        #   非合并间隔轮 (r % merge_every != 0): 跳过聚合 (论文 else 分支);
-        #   否则: 执行置换对齐合并 (注入点 B 触发).
+        #   合并轮 (r>=warmup 且 r%merge_every==0 且未到 finetune 期):
+        #       执行置换对齐合并 (注入点 B 触发), 覆盖该轮朴素平均;
+        #   其余间隔轮 / 收尾微调期: 继续朴素平均聚合 (不置换).
         self._dimat_merge_now = False
         self._dimat_probe = None
         if self._dimat_enabled:
@@ -1493,12 +1497,16 @@ class AsyncDFLClient:
             _dcfg = DIMATConfig.from_dict(self._dimat_cfg)
             self._dimat_merge_now = _dcfg.should_merge(
                 self._communication_round, self._num_round_total)
-            if not self._dimat_merge_now and \
-                    not _dcfg.should_aggregate_plain(self._communication_round):
+            # 非合并轮默认仍执行朴素平均聚合 (传输+聚合模型), 仅"置换匹配"为条件触发;
+            #   唯一例外: 预训练期 warmup_mode="none" 可纯本地跳过聚合 (论文原始
+            #   预训练语义, 可由用户显式选择). 其余间隔轮/收尾微调期均保持聚合.
+            _warmup_none_skip = (
+                self._communication_round < _dcfg.warmup_rounds
+                and _dcfg.warmup_mode == "none")
+            if (not self._dimat_merge_now) and _warmup_none_skip:
                 self.logger.info(
-                    f"DIMAT 非合并轮 (local_round={self._communication_round}, "
-                    f"merge_every={_dcfg.merge_every}, warmup={_dcfg.warmup_rounds}), "
-                    f"跳过聚合",
+                    f"DIMAT 预训练期(warmup_mode=none) 纯本地, 跳过聚合 "
+                    f"(local_round={self._communication_round})",
                     extra={"tag": "DIMAT"},
                 )
                 return []
@@ -1601,7 +1609,14 @@ class AsyncDFLClient:
                         probe_input=probe,
                         local_round=self._communication_round,
                         i_seed=self._i_seed,
-                        logger=self.logger)
+                        logger=self.logger,
+                        client_id=self._client_id,
+                        neighbor_ids=[int(nb.sender_id) for nb in valid_neighbors],
+                        sample_counts={
+                            int(self._client_id): int(self._trainsetSize),
+                            **{int(nb.sender_id): int(getattr(nb, "data_num", 0))
+                               for nb in valid_neighbors},
+                        })
 
                 # 重组 (模型, 权重, 是否本地) 序列, 与 data_sizes 对齐:
                 #   "local" (anchor_idx=-1): [本地(锚)] + 对齐邻居(原序)

@@ -1,7 +1,11 @@
 __pycache__/
 *.pyc
+# --- 结果与日志目录 (运行时产物, 不入库) ---
 experiment/results/
-experiment/data/
+experiment/results_ab/
+experiment/logs/
 *.log
+# --- 数据与缓存 ---
+experiment/data/
 experiment/cache/
 .DS_Store

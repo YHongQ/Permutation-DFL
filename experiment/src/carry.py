@@ -10,6 +10,7 @@ import heapq
 import os
 import random
 import copy
+import warnings
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import List, Dict, Any, Optional
@@ -98,6 +99,15 @@ class AsyncDFLSimulator:
                 torch.use_deterministic_algorithms(True, warn_only=True)
             except Exception:
                 pass  # 旧版本 torch 无该 API 时静默跳过 (cudnn 设置已覆盖主要来源)
+            # LocalResponseNorm (AlexCifarNet 等) 的 CUDA 反向由 avg_pool3d 实现,
+            # PyTorch 未为其提供确定性实现, 每次反向都会打印一条 UserWarning.
+            # 该算子本身确定性良好, 且此处已用 warn_only=True 容错, 故按消息过滤,
+            # 避免任务启动日志被这条与模型无关的噪声告警淹没.
+            warnings.filterwarnings(
+                "ignore",
+                message=r"avg_pool3d_backward_cuda does not have a deterministic implementation",
+                category=UserWarning,
+            )
 
         # 数据
         data_dir = sys_cfg.get("data_dir", "../data")

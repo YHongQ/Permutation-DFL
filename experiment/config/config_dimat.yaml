@@ -19,24 +19,36 @@
 # 建议 experiment.shared_init: true (model merging 的前提, 论文设定).
 
 # --- 合并调度 (单位一律为客户端本地通信轮, 与 num_local_epoch 解耦) ---
-warmup_rounds: 20     # 预训练轮数: 前若干通信轮不置换
-warmup_mode: "none"   # 预训练期行为 (warmup_rounds > 0 时生效):
+warmup_rounds: 10     # 预训练轮数: 前若干通信轮不置换
+warmup_mode: "aggregate"   # 预训练期行为 (warmup_rounds > 0 时生效):
                       #   "none"     : 纯本地训练, 不置换不聚合 (论文原始预训练)
                       #   "aggregate": 本地训练 + DFedAvg 朴素加权聚合 (不置换对齐)
-merge_every: 1        # 置换对齐间隔: 每多少个通信轮执行一次对齐合并
+merge_every: 5        # 置换对齐间隔: 每多少个通信轮执行一次对齐合并
 finetune_rounds: 0    # 收尾微调轮数 (论文有 final fine-tuning; 0=不启用)
 
 # --- 对齐目标 (锚点选择) ---
+# 由 src/aligners/target_selector 统一分发, 可切换:
 # "local":  论文默认 —— 每个邻居对齐到本地模型 (本地为锚点).
 #           风险: 本地模型排列不佳时 (non-IID 偏斜), 邻域被差锚点拖入局部最优.
 # "random": 从 {本地模型 ∪ 有效邻居} 中随机选一个作为对齐锚点
 #           (i_seed + 本地轮次播种, 可复现), 其余模型全部对齐到该锚点.
 #           匹配计算量与 "local" 完全相同 (deg 次对齐), 且锚点随机轮换
 #           可跳出局部最优, 不依赖 BFS 等拓扑结构假设.
-align_target: "local"
+# "medoid": 共识中位数 —— 在候选集 {本地 ∪ 邻居} 中, 选与各候选 "对齐代价"
+#           总和最小的模型作锚点 (激活空间几何中位数). 仅用无标签探针激活,
+#           确定性、最代表/最无偏; 当某邻居比本地更 "居中" 时自动选其为锚,
+#           避免 local 长期垄断与 random 的噪声. 计算量 O(deg^2) 次 LAP 粗选.
+# "bfs":    以全局根节点为锚点 (BFS 式中心对齐的轻量适配). 根由 bfs_root_node
+#           指定; 为 -1 时取样本数量最多的节点构造根. 需调用方在 align_for_merge
+#           传入 client_id / neighbor_ids / sample_counts; 根不可达时回退本地.
+align_target: "medoid"
+
+# bfs 模式根节点 ID (-1 = 由样本数量最多的节点自动构造根节点).
+# 仅当 align_target: "bfs" 时生效.
+bfs_root_node: -1
 
 # --- 激活匹配 ---
-probe_size: 256       # 探针 batch 样本数 (激活提取用, 取本地训练集,
+probe_size: 1024       # 探针 batch 样本数 (激活提取用, 取本地训练集,
                       # 确定性子集: 由 i_seed 播种, 首次合并时缓存复用)
 probe_shuffle: false  # 每次合并是否重采探针 (false=固定探针, 置换跨轮可比)
 

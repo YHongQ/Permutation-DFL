@@ -8,6 +8,13 @@
     P_ℓ* = argmax_{P} <P, Z^(target)_ℓ (Z^(source)_ℓ)^T>
     求解后, 对 source 应用 P_ℓ (输出侧) 和 P_{ℓ-1} (输入侧)
 
+置换方向约定 (git-re-basin, 关键):
+    _solve_permutation 返回 perm 采用 perm[target]=source 约定, 即 perm[k]=j
+    表示对齐后第 k 位 (=target 第 k 个神经元) 填入 source 第 j 个神经元.
+    配合 source.weight[perm] (gather), 对齐模型精确落入 target 空间, 使
+    DIMAT 的权重平均合并有效. 切勿改回 perm[source]=target (旧实现), 那会
+    落回 perm^2 空间, 破坏合并 (见 _solve_permutation 注释与实现文档 FAQ).
+
 剪枝鲁棒性:
   - 仅对存活神经元 (mask=True) 提取激活
   - 维度相同 → LAP (匈牙利算法)
@@ -124,15 +131,17 @@ class LayerwiseActivationAligner(Aligner):
         # 逐层对齐 (禁止跨层: 每层独立求解)
         prev_perm = None  # 上一层的输出置换 (用于重排当前层输入侧)
         prev_out_dim = 0  # 上一层的输出维度 (用于判断是否可传递置换)
+        prev_out_ch = 0   # 上一层输出通道数 (Conv 输出通道, 用于 Conv->Linear 展平补偿)
         for name, module in aligned.named_modules():
             if not isinstance(module, ALIGNABLE_LAYERS):
                 continue
             if name not in target_acts or name not in source_acts:
                 continue
 
-            # 应用上一层置换到当前层输入侧 (仅当维度匹配时, 跨 Conv->Linear 展平跳过)
+            # 应用上一层置换到当前层输入侧
             in_dim = module.weight.size(1)  # 当前层输入维度
             if prev_perm is not None and prev_out_dim == in_dim:
+                # 常规 Conv->Conv / Linear->Linear: 输入通道一一对应
                 with torch.no_grad():
                     if isinstance(module, nn.Conv2d):
                         # weight: (out, in, kh, kw) -> 重排 in 维
@@ -140,6 +149,18 @@ class LayerwiseActivationAligner(Aligner):
                     elif isinstance(module, nn.Linear):
                         # weight: (out, in) -> 重排 in 维
                         module.weight.data = module.weight.data[:, prev_perm]
+            elif (prev_perm is not None and in_dim > prev_out_dim
+                  and prev_out_ch > 0 and in_dim % prev_out_ch == 0):
+                # Conv -> Linear 展平过渡 (如 AlexCifarNet: Conv(64) -> Linear(4096)):
+                # 上一层输出通道被置换后, 展平向量的元素顺序随之改变, 必须同步
+                # 重排 Linear 的输入列, 否则对齐后模型函数被破坏 (DIMAT 失效根因).
+                #   new_flat[j*S + s] = old_flat[prev_perm[j]*S + s],  S = H*W
+                #   => flat_perm[j*S + s] = prev_perm[j]*S + s
+                with torch.no_grad():
+                    S = in_dim // prev_out_ch
+                    idx = torch.arange(in_dim, device=module.weight.device)
+                    flat_perm = prev_perm.to(module.weight.device)[idx // S] * S + (idx % S)
+                    module.weight.data = module.weight.data[:, flat_perm]
 
             # 求解当前层置换 (输出神经元匹配)
             curr_perm = self._solve_permutation(
@@ -152,6 +173,7 @@ class LayerwiseActivationAligner(Aligner):
 
             prev_perm = curr_perm
             prev_out_dim = module.weight.size(0)  # 当前层输出维度
+            prev_out_ch = module.weight.size(0) if isinstance(module, nn.Conv2d) else 0
 
         return aligned
 
@@ -164,8 +186,10 @@ class LayerwiseActivationAligner(Aligner):
             source_act: 源激活 (n, d_S)
 
         Returns:
-            perm: (d_S,), perm[i]=j 表示 source 第 i 个神经元重排后放到位置 j
-                  (即 source.weight[perm] 后第 j 位对应原 source 的 i 位)
+            perm: (d_S,), perm[i]=j 表示对齐后第 i 个位 (=target 第 i 个神经元)
+                  应填入 source 第 j 个神经元 (即 source.weight[perm][i]
+                  = source.weight[j], j=perm[i]). 这是 git-re-basin 约定
+                  perm[target]=source, 与下方 weight[perm] 的 gather 语义一致.
                   None=无需置换
         """
         d_t = target_act.size(1)
@@ -179,23 +203,32 @@ class LayerwiseActivationAligner(Aligner):
         if d_t == d_s:
             # 同构: LAP (匈牙利算法)
             # sim[i,j] 大表示 target i 与 source j 相似
-            # 我们要找 source->target 的映射: perm[i]=j 使 source[i] 对齐到 target[j]
-            # 即: argmax_j sim[j, i] for each i
-            # linear_sum_assignment 求最小代价, 用 -sim
+            # 目标: 求 target->source 映射 perm[i]=j 使 target[i] 对齐到 source[j]
+            #       配合下方 weight[perm] (gather), 新模型第 i 位 = source 第 j 位
+            #       (j=perm[i]), 从而对齐模型落入 target 空间, 权重平均有效.
+            #       注意: 此处 perm 必须采用 perm[target]=source 约定, 否则
+            #       会落回 perm^2 空间, 破坏 DIMAT 的权重平均合并 (见实现文档 FAQ).
             cost = -sim.cpu().numpy()  # (d_T, d_S) = (d, d)
             row_ind, col_ind = linear_sum_assignment(cost)
             # row_ind = target 维度索引, col_ind = source 维度索引
-            # 我们要 perm[source_idx] = target_idx
+            # perm[target_idx] = source_idx
             perm = torch.zeros(d_s, dtype=torch.long, device=source_act.device)
-            perm[col_ind] = torch.tensor(row_ind, dtype=torch.long, device=source_act.device)
+            perm[row_ind] = torch.tensor(col_ind, dtype=torch.long, device=source_act.device)
             return perm
         else:
-            # 异构: Sinkhorn OT
-            # sim: (d_T, d_S), 代价 = -sim
+            # 异构: Sinkhorn OT (本项目未启用剪枝, d_t==d_s 恒成立, 此分支实际不进入;
+            #       保留仅作接口兼容). sim: (d_T, d_S), 代价 = -sim =>
+            #       T[i,j] 大表示 target i 与 source j 匹配.
             cost = -sim
             T = sinkhorn_assignment(cost, n_iter=self.sinkhorn_iters,
                                     eps=self.sinkhorn_eps)
-            # T[i,j] 大表示 target i 与 source j 匹配
-            # 转为 source->target 的映射
-            match = sinkhorn_to_permutation(T.T)  # (d_S,) match[i]=j
-            return match
+            # 与 LAP 分支一致的 target->source 约定: 先得到 source->target 的
+            # 硬匹配, 再求其逆置换, 保证返回长度 = d_S, 可直接用于
+            # source.weight[perm] (gather) 且落回 target 空间.
+            match_src2tgt = sinkhorn_to_permutation(T.T)  # (d_S,) source->target
+            perm = torch.empty(d_s, dtype=torch.long, device=source_act.device)
+            valid = match_src2tgt >= 0
+            perm[match_src2tgt[valid]] = torch.arange(d_s, device=source_act.device)[valid]
+            # 未匹配的 source 神经元保留原位 (真实剪枝场景需进一步处理, 当前不触发)
+            perm[~valid] = torch.arange(d_s, device=source_act.device)[~valid]
+            return perm

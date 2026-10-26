@@ -31,8 +31,9 @@ _CONFIG_DIRNAME = os.path.join(
 )
 DEFAULT_DIMAT_CONFIG_PATH = os.path.join(_CONFIG_DIRNAME, "config_dimat.yaml")
 
-# 对齐目标可选值 (文档 §1.7): local=论文默认; random=随机选锚
-VALID_ALIGN_TARGETS = ("local", "random")
+# 对齐目标可选值 (文档 §1.7): local=论文默认; random=随机选锚;
+# medoid=共识中位数 (激活空间几何中位数); bfs=全局根节点为锚
+VALID_ALIGN_TARGETS = ("local", "random", "medoid", "bfs")
 
 # 预训练期行为可选值 (文档 §1.6): none=纯本地预训练; aggregate=朴素聚合
 VALID_WARMUP_MODES = ("none", "aggregate")
@@ -62,7 +63,11 @@ class DIMATConfig:
                      "aggregate"(DFedAvg 朴素聚合但不置换)
         finetune_rounds: 收尾微调轮数 (本地通信轮); 最后若干轮禁用合并
         align_target: 对齐锚点, "local"(邻居→本地, 论文默认) /
-                      "random"(随机选锚, 跳出局部最优)
+                      "random"(随机选锚, 跳出局部最优) /
+                      "medoid"(共识中位数, 选与各候选对齐代价最小者) /
+                      "bfs"(以全局根节点为锚, 需 bfs_root_node 或样本量上下文)
+        bfs_root_node: bfs 模式下的根节点 ID; -1 表示由样本数量最多的节点自动
+                       构造根节点 (需在 align_for_merge 调用时提供 sample_counts)
         probe_size: 激活匹配探针样本数 (本地训练集确定性子集)
         probe_shuffle: 每次合并是否重采探针
         self_in_merge: 合并是否含本地自项 π_ii·x_i
@@ -77,6 +82,7 @@ class DIMATConfig:
     warmup_mode: str = "none"
     finetune_rounds: int = 0
     align_target: str = "local"
+    bfs_root_node: int = -1
     probe_size: int = 256
     probe_shuffle: bool = False
     self_in_merge: bool = True
@@ -124,6 +130,8 @@ class DIMATConfig:
             raise ValueError(
                 f"align_target 必须是 {VALID_ALIGN_TARGETS} 之一, 实际: {align_target}")
 
+        bfs_root_node = int(data.get("bfs_root_node", -1))
+
         probe_size = int(data.get("probe_size", 256))
         if probe_size < 16:
             raise ValueError(
@@ -149,6 +157,7 @@ class DIMATConfig:
             warmup_mode=warmup_mode,
             finetune_rounds=finetune_rounds,
             align_target=align_target,
+            bfs_root_node=bfs_root_node,
             probe_size=probe_size,
             probe_shuffle=bool(data.get("probe_shuffle", False)),
             self_in_merge=bool(data.get("self_in_merge", True)),
@@ -168,6 +177,7 @@ class DIMATConfig:
             "warmup_mode": self.warmup_mode,
             "finetune_rounds": self.finetune_rounds,
             "align_target": self.align_target,
+            "bfs_root_node": self.bfs_root_node,
             "probe_size": self.probe_size,
             "probe_shuffle": self.probe_shuffle,
             "self_in_merge": self.self_in_merge,
@@ -189,6 +199,7 @@ class DIMATConfig:
         return (f"merge_every={self.merge_every} | "
                 f"warmup={self.warmup_rounds}({self.warmup_mode}) | "
                 f"finetune={self.finetune_rounds} | align={self.align_target} | "
+                f"bfs_root={self.bfs_root_node} | "
                 f"probe={self.probe_size} | self_in_merge={self.self_in_merge} | "
                 f"bn_recalib={self.bn_recalibrate}×{self.bn_recalib_batches}")
 

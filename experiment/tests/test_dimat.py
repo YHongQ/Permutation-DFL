@@ -54,7 +54,7 @@ def test_dimat_config_validation():
     bad_cases = [
         {"merge_every": 0},
         {"merge_every": -2},
-        {"align_target": "bfs"},
+        {"align_target": "invalid_mode"},  # bfs 现已合法 (与 local/random/medoid 并列)
         {"warmup_mode": "pretrain"},
         {"probe_size": 8},
         {"warmup_rounds": -1},
@@ -69,6 +69,10 @@ def test_dimat_config_validation():
             raise AssertionError(f"{data} 应抛 ValueError")
         except ValueError:
             pass
+
+    # 合法对齐目标 (含新增 medoid/bfs) 不报错
+    for at in ("local", "random", "medoid", "bfs"):
+        DIMATConfig.from_dict({"align_target": at})
 
 
 def test_should_merge_scheduling():

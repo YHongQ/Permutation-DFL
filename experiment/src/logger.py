@@ -29,21 +29,27 @@ def _get_logs_dir(result_dir: str) -> str:
     return logs_dir
 
 
-def setup_carry_logger(result_dir: str) -> logging.Logger:
-    """初始化 CarryLog 主执行日志 (输出到 logs/CarryLog.log + 控制台)."""
+def setup_carry_logger(result_dir: str, file_enabled: bool = True) -> logging.Logger:
+    """初始化 CarryLog 主执行日志.
+
+    file_enabled=True  : 同时输出到 logs/CarryLog.log 文件与控制台;
+    file_enabled=False : 仅输出到控制台, 不创建/写入 CarryLog.log 文件
+                         (由日志开关 event_queue_log 控制, 关闭时减少磁盘写).
+    """
     logs_dir = _get_logs_dir(result_dir)
     logger = logging.getLogger("CarryLog")
     logger.setLevel(logging.INFO)
     if logger.handlers:
         return logger
-    log_file = os.path.join(logs_dir, "CarryLog.log")
     fmt = logging.Formatter(
         "%(asctime)s - [%(tag)s] - %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    fh = logging.FileHandler(log_file, encoding="utf-8")
-    fh.setFormatter(fmt)
-    logger.addHandler(fh)
+    if file_enabled:
+        log_file = os.path.join(logs_dir, "CarryLog.log")
+        fh = logging.FileHandler(log_file, encoding="utf-8")
+        fh.setFormatter(fmt)
+        logger.addHandler(fh)
     ch = logging.StreamHandler()
     ch.setFormatter(fmt)
     logger.addHandler(ch)

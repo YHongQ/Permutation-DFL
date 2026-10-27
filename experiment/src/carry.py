@@ -79,13 +79,16 @@ class AsyncDFLSimulator:
         self.sim_time_limit = float(sys_cfg.get("sim_time_limit", 0) or 0)
         self.record_train_finish_interval = int(sys_cfg.get("record_train_finish_interval", 1))
         self.test_mode = exp_cfg.get("test_mode", False)
-        # 日志输出开关 (默认开启): client_log 控制每客户端独立日志 (ClientLog/),
-        # event_queue_log 控制事件执行队列快照 ([QUEUE]); 二者关闭时不写对应磁盘日志,
-        # 以减少任务过程中的磁盘 IO、提升执行速度. 测试/指标日志 (RecordLog, 记录
-        # 准确率变化) 不受此开关控制, 始终输出.
+        # 日志输出开关 (默认开启):
+        #   client_log     : 控制每客户端独立日志 (ClientLog/); 关闭时不写该目录文件.
+        #   event_queue_log: 控制主执行日志文件 logs/CarryLog.log 是否落盘 (事件执行/
+        #                    队列快照等全部执行日志均写入此文件); 关闭时仅输出到控制台、
+        #                    不创建/写入 CarryLog.log, 以减少任务过程中的磁盘 IO、提升
+        #                    执行速度. 测试/指标日志 RecordLog (记录准确率变化) 不受此
+        #                    开关控制, 始终输出.
         log_cfg = config.get("logging", {})
         self.verbose_client_log = bool(log_cfg.get("client_log", True))
-        self.verbose_queue_log = bool(log_cfg.get("event_queue_log", True))
+        self.verbose_event_log = bool(log_cfg.get("event_queue_log", True))
         device_str = sys_cfg.get("device", "cpu")
         self.device = torch.device(device_str)
 
@@ -184,7 +187,8 @@ class AsyncDFLSimulator:
             client_levels=self._client_levels)
 
         # 日志 (必须在 DSpodFL 初始化之前, 因为 DSpodFL 配置加载需要日志)
-        self.carry_logger = setup_carry_logger(result_dir)
+        self.carry_logger = setup_carry_logger(
+            result_dir, file_enabled=self.verbose_event_log)
         self.record_logger = setup_record_logger(result_dir)
 
         # 算法选择 (DFedAvg / DFedSAM / DSpodFL / DSGD)
@@ -970,8 +974,8 @@ class AsyncDFLSimulator:
             etype=EventType.TRAIN_START, client_id=event.client_id))
 
         # 记录事件队列快照: 展示所有客户端的当前执行顺序和时间
-        # (受日志开关 event_queue_log 控制, 关闭时不写该快照以减少磁盘 IO)
-        if self.verbose_queue_log:
+        # (受日志开关 event_queue_log 控制; 关闭时既不计算也不写该快照, 进一步减少开销)
+        if self.verbose_event_log:
             self._log_queue_snapshot(event.time, event.client_id)
 
     def _handle_model_arrive(self, event: Event):

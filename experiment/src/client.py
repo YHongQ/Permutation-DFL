@@ -30,6 +30,7 @@ from src.time_estimator import (
 from src.utils import Set_ClientName, assign_dataset
 from src.fedpfn import apply_gradient_mask
 from typing import List, Optional, Tuple
+from src.logger import get_null_logger
 
 
 class AsyncDFLClient:
@@ -38,7 +39,7 @@ class AsyncDFLClient:
     def __init__(self, client_id: int, model_name: str, dataset_name: str,
                  batch_size: int, num_local_epoch: int, lr: float, momentum: float,
                  device: torch.device, config: dict, result_dir: str,
-                 init_seed: int = None):
+                 init_seed: int = None, verbose: bool = True):
         self._client_id = client_id
         self._client_name = Set_ClientName(client_id)
         self._model_name = model_name
@@ -224,21 +225,26 @@ class AsyncDFLClient:
         self._sam_first_grad_norm = 0.0  # 第一轮梯度范数 (用于日志)
 
         # 客户端日志 (输出到 logs/ClientLog/)
-        client_dir = os.path.join(result_dir, "logs", "ClientLog")
-        os.makedirs(client_dir, exist_ok=True)
-        self.logger = logging.getLogger(self._client_name)
-        self.logger.setLevel(logging.INFO)
-        if not self.logger.handlers:
-            fh = logging.FileHandler(
-                os.path.join(client_dir, f"{self._client_name}.log"),
-                mode="a", encoding="utf-8",
-            )
-            fmt = logging.Formatter(
-                f"%(asctime)s - {self._client_name} - [%(tag)s] - %(message)s",
-                datefmt="%Y-%m-%d %H:%M:%S",
-            )
-            fh.setFormatter(fmt)
-            self.logger.addHandler(fh)
+        # verbose=False (日志开关关闭) 时不创建 ClientLog 目录与文件, 改用空日志器,
+        # 以减少任务过程中的磁盘写操作; 测试/指标日志 (RecordLog) 不受此开关控制.
+        if verbose:
+            client_dir = os.path.join(result_dir, "logs", "ClientLog")
+            os.makedirs(client_dir, exist_ok=True)
+            self.logger = logging.getLogger(self._client_name)
+            self.logger.setLevel(logging.INFO)
+            if not self.logger.handlers:
+                fh = logging.FileHandler(
+                    os.path.join(client_dir, f"{self._client_name}.log"),
+                    mode="a", encoding="utf-8",
+                )
+                fmt = logging.Formatter(
+                    f"%(asctime)s - {self._client_name} - [%(tag)s] - %(message)s",
+                    datefmt="%Y-%m-%d %H:%M:%S",
+                )
+                fh.setFormatter(fmt)
+                self.logger.addHandler(fh)
+        else:
+            self.logger = get_null_logger(self._client_name)
         self.logger.info(
             f"初始化完成 | model={model_name} | epoch={num_local_epoch} | "
             f"batch_size={batch_size} | lr={lr} | device={device}",

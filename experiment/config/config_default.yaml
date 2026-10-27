@@ -43,15 +43,15 @@ system:
   num_client: 10                    # 客户端数量
   num_local_class: -1               # 每客户端本地类别数, -1=全部类别
   non_iid_alpha: 0.5                # Dirichlet Non-IID 浓度参数; 越小越不均匀 (按数据集类别数划分)
-  dataset: "CIFAR100"                # 数据集名称 (见上方配套表)
-  model: "ResNet8"             # 模型名称 (见上方配套表)
+  dataset: "SVHN"                # 数据集名称 (见上方配套表)
+  model: "AlexCifarNet"             # 模型名称 (见上方配套表)
   i_seed: 1114                      # 全局随机种子
   num_round: 80000                    # 每客户端最少要完成的通信轮数 (快设备会跑更多轮, 直至最慢设备达到此值)
-  deadline_hours: 24               # 仿真截止时限 (真实运行小时数), 超过则强制停止并保存结果; 0=不限
+  deadline_hours: 40               # 仿真截止时限 (真实运行小时数), 超过则强制停止并保存结果; 0=不限
   sim_time_limit: 0                # 仿真时间上限 (虚拟秒), 事件时间超过则停止并保存结果; 0=不限 (由 num_round 主导)
   res_root: "results"               # 结果保存根目录
   connected_matrix_density: 0.2     # 拓扑连接密度 (0-1, 仅 random/spectral_gap)
-  record_train_finish_interval: 2    # 每 N 次 TRAIN_FINISH 触发一次指标采集 (1=每次都采集)
+  record_train_finish_interval: 3    # 每 N 次 TRAIN_FINISH 触发一次指标采集 (1=每次都采集)
   device: "cuda:0"                     # 计算设备 (全局唯一): cpu/cuda/cuda:0
   data_dir: "/mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/Code11/data"               # 数据根目录 (相对路径相对 experiment 目录解析; 服务器可改为绝对路径如 /home/user/data)
   preload_data: true                  # TinyImageNet 内存常驻: 启动时一次性解码全部图像驻留内存 (~1.35GB, ~9s),
@@ -70,7 +70,7 @@ system:
 
 # --- 客户端训练 ---
 client:
-  lr: 0.1                          # 学习率
+  lr: 0.01                          # 学习率
   batch_size: 128                   # 本地训练 batch 大小
   num_local_epoch: 5                # 本地训练 epoch 数 (控制计算量)
   momentum: 0.9                     # SGD 动量
@@ -79,7 +79,7 @@ client:
   # 强烈建议 CIFAR100/TinyImageNet 等多类 Non-IID 实验设为 0.0005 (主流 FL 论文
   # 标准值): 实测无权重衰减时, 客户端本地训练损失可降至 ~0 (完全记忆本地
   # ~5000 张图) 而测试精度停滞在 0.2x, 是 CIFAR100 精度异常偏低的主因之一.
-  weight_decay: 0.0005
+  weight_decay: 0.0000
 
   # 学习率调度 (按通信轮次 k 衰减, 对抗后期过拟合/震荡; 默认 none=保持历史行为):
   #   "none"        : 恒定 lr; 算法原生调度 (DSpodFL constant/inverse,
@@ -107,6 +107,18 @@ client:
 experiment:
   test_mode: false                  # true: 跳过数据加载和实际训练, 仅验证异步逻辑
   shared_init: false                 # true: 所有客户端共享同一初始权重 (DFL 标准)
+
+# --- 日志输出开关 ---
+# 关闭下列选项可减少任务过程中的磁盘写操作, 从而提升执行速度.
+#   client_log     : true=输出每客户端独立日志 (logs/ClientLog/ClientXXXXX.log);
+#                    false=不创建/写入每客户端日志文件 (改用空日志器, 无磁盘写).
+#   event_queue_log: true=输出事件执行队列快照 ([QUEUE] 标签, 记录各客户端当前执行顺序/时间);
+#                    false=不输出该队列快照.
+# 注意: 测试/指标日志 RecordLog (记录准确率随训练的变化) 不受本开关控制,
+#       必须始终输出, 请勿在此处关闭.
+logging:
+  client_log: true
+  event_queue_log: true
 
 # --- 客户端链路等级分配比例 (仅此处可调, 其余 GE 参数内置在 link_quality.py) ---
 # 总和必须 = 1.0; 同时用于 GE 链路模型和客户端传输等级分配
@@ -154,8 +166,8 @@ analysis:
 #             新建 config/config_<name>.yaml, 并在 resolve_method 中补充自动设置逻辑.
 
 method:
-  name: "none"
-  # name: "subset"
+  # name: "none"
+  name: "subset"
   # name: "pan"
   # name: "dimat"
   # name: "tna"
@@ -169,5 +181,5 @@ method:
 # 注意: dspodfl 和 dfedsam 可同时启用 (DFedSAM + 偶发性), 此时 algorithm 设为 "dspodfl" 即可
 # algorithm: "dfedavg"                # 默认使用标准 DFedAvg
 # algorithm: "dfedsam"
-algorithm: "dsgd"
+algorithm: "dfedavg"
 # algorithm: "dspodfl"

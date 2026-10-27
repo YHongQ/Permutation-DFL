@@ -79,6 +79,13 @@ class AsyncDFLSimulator:
         self.sim_time_limit = float(sys_cfg.get("sim_time_limit", 0) or 0)
         self.record_train_finish_interval = int(sys_cfg.get("record_train_finish_interval", 1))
         self.test_mode = exp_cfg.get("test_mode", False)
+        # 日志输出开关 (默认开启): client_log 控制每客户端独立日志 (ClientLog/),
+        # event_queue_log 控制事件执行队列快照 ([QUEUE]); 二者关闭时不写对应磁盘日志,
+        # 以减少任务过程中的磁盘 IO、提升执行速度. 测试/指标日志 (RecordLog, 记录
+        # 准确率变化) 不受此开关控制, 始终输出.
+        log_cfg = config.get("logging", {})
+        self.verbose_client_log = bool(log_cfg.get("client_log", True))
+        self.verbose_queue_log = bool(log_cfg.get("event_queue_log", True))
         device_str = sys_cfg.get("device", "cpu")
         self.device = torch.device(device_str)
 
@@ -524,7 +531,7 @@ class AsyncDFLSimulator:
                 batch_size=cli_cfg["batch_size"], num_local_epoch=cli_cfg["num_local_epoch"],
                 lr=cli_cfg["lr"], momentum=cli_cfg["momentum"],
                 device=self.device, config=self.config, result_dir=self.result_dir,
-                init_seed=init_seed,
+                init_seed=init_seed, verbose=self.verbose_client_log,
             )
             client.set_compute_level(compute_levels[i])
             client.set_transport_level(trans_levels[i])
@@ -963,7 +970,9 @@ class AsyncDFLSimulator:
             etype=EventType.TRAIN_START, client_id=event.client_id))
 
         # 记录事件队列快照: 展示所有客户端的当前执行顺序和时间
-        self._log_queue_snapshot(event.time, event.client_id)
+        # (受日志开关 event_queue_log 控制, 关闭时不写该快照以减少磁盘 IO)
+        if self.verbose_queue_log:
+            self._log_queue_snapshot(event.time, event.client_id)
 
     def _handle_model_arrive(self, event: Event):
         info: NeighborInfo = event.payload

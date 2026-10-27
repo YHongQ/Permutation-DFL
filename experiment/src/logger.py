@@ -87,3 +87,16 @@ def setup_client_logger(client_id: int, result_dir: str) -> logging.Logger:
     fh.setFormatter(fmt)
     logger.addHandler(fh)
     return logger
+
+
+def get_null_logger(name: str) -> logging.Logger:
+    """返回一个不写磁盘的空日志器 (NullHandler).
+
+    用于日志输出开关关闭时, 替代每客户端日志器, 避免打开/写入 ClientLog 文件,
+    从而减少任务过程中的磁盘 IO. 命名沿用 client_name 以保证与 carry 侧引用一致.
+    """
+    logger = logging.getLogger(name)
+    logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        logger.addHandler(logging.NullHandler())
+    return logger

@@ -155,9 +155,69 @@ def verify_sheets_match(path1: str, path2: str) -> None:
 
 
 # ---------------------------------------------------------------------
+# Excel 输出
+# ---------------------------------------------------------------------
+def write_excel(path, d1, d2, labels, band, pair):
+    """将两方式的聚合(或单对)结果写出 Excel.
+
+    首列 alpha; 之后每方式依次跟 <label>_Acc 与 <label>_<band>
+    (聚合模式有统计量, 单对模式仅 Acc)。另建 meta 表记录各方式取的
+    最近邻时刻与样本数。
+    """
+    a1 = np.array(d1["alphas"], dtype=float)
+    a2 = np.array(d2["alphas"], dtype=float)
+
+    def _agg(d):
+        c = d["curves"]
+        if c.shape[0] > 1:
+            mean = c.mean(axis=0)
+            std = c.std(axis=0, ddof=1)
+            if band == "sem":
+                std = std / np.sqrt(c.shape[0])
+            return mean, std
+        return c[0], None
+
+    m1, s1 = _agg(d1)
+    m2, s2 = _agg(d2)
+    # 以 d1 的 alpha 为基准, 将 d2 插值对齐 (两工程 alpha 网格通常一致)
+    m2a = np.interp(a1, a2, m2)
+    s2a = np.interp(a1, a2, s2) if s2 is not None else None
+    has_std = (s1 is not None) and (s2 is not None)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "comparison"
+    header = ["alpha"]
+    for lab in labels:
+        header.append(f"{lab}_Acc")
+        if has_std:
+            header.append(f"{lab}_{band}")
+    ws.append(header)
+    for i, a in enumerate(a1):
+        row = [float(a), float(m1[i])]
+        if has_std:
+            row.append(float(s1[i]))
+        row.append(float(m2a[i]))
+        if has_std:
+            row.append(float(s2a[i]))
+        ws.append(row)
+
+    meta = wb.create_sheet("meta")
+    meta.append(["method", "t_star", "n_sheets", "band", "alpha_points"])
+    meta.append([labels[0], round(float(d1["t_star"]), 4),
+                 int(d1["curves"].shape[0]), band, len(a1)])
+    meta.append([labels[1], round(float(d2["t_star"]), 4),
+                 int(d2["curves"].shape[0]), band, len(a2)])
+    if pair is not None:
+        meta.append(["note", f"pair mode: 单客户端对 {pair}, 无跨组合统计量"])
+    wb.save(path)
+    print(f"[Barrier_anlysis_plot] 已保存 Excel: {path}")
+
+
+# ---------------------------------------------------------------------
 # 绘图
 # ---------------------------------------------------------------------
-def plot_compare(dir1, dir2, time, pair, output, labels, band) -> None:
+def plot_compare(dir1, dir2, time, pair, output, labels, band, excel=None) -> None:
     xlsx1 = find_xlsx(dir1)
     xlsx2 = find_xlsx(dir2)
     verify_sheets_match(xlsx1, xlsx2)
@@ -200,6 +260,9 @@ def plot_compare(dir1, dir2, time, pair, output, labels, band) -> None:
     plt.close(fig)
     print(f"[Barrier_anlysis_plot] 已保存: {output}")
 
+    if excel:
+        write_excel(excel, d1, d2, labels, band, pair)
+
 
 # ---------------------------------------------------------------------
 # CLI
@@ -218,18 +281,21 @@ def main():
     p.add_argument("--labels", type=str, nargs=2, metavar=("L1", "L2"),
                    default=None, help="两方式图例名")
     p.add_argument("--band", type=str, choices=["std", "sem"],
-                   default="std", help="阴影用标准差(std)或标准误(sem)")
+                   default="std", help="阴影/Excel 误差列用标准差(std)或标准误(sem)")
+    p.add_argument("--excel", type=str, default=None,
+                   help="输出 Excel 路径 (默认与 --output 同名 .xlsx)")
     args = p.parse_args()
 
     def _base(d):
         return os.path.basename(d.rstrip(os.sep))
     labels = args.labels if args.labels else (_base(args.dir1), _base(args.dir2))
     output = args.output if args.output else f"barrier_compare_T{args.time}.png"
+    excel = args.excel if args.excel else os.path.splitext(output)[0] + ".xlsx"
 
     plot_compare(
         args.dir1, args.dir2, args.time,
         tuple(args.pair) if args.pair else None,
-        output, labels, args.band,
+        output, labels, args.band, excel,
     )
 
 

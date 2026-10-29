@@ -35,6 +35,8 @@ from src.time_estimator import get_model_size_bytes
 from src.utils import Set_ClientName, Get_ClientID, assign_dataset
 from src.barrier_evaluator import (BarrierRecorder, validate_barrier_config,
                                    BARRIER_VIS_INTERVAL, BARRIER_VIS_ENABLED)
+from src.channel_alignment import (ChannelAlignRecorder, CHANNEL_ALIGN_INTERVAL,
+                                   CHANNEL_ALIGN_DEADLINE)
 
 
 class EventType(Enum):
@@ -150,7 +152,9 @@ class AsyncDFLSimulator:
             self.class_distribution = None
             # test_mode 下若开启壁垒评估或对齐, 仍需加载测试集
             analysis_cfg = config.get("analysis", {})
-            if analysis_cfg.get("barrier", False) or analysis_cfg.get("align", False):
+            if (analysis_cfg.get("barrier", False)
+                    or analysis_cfg.get("align", False)
+                    or analysis_cfg.get("channel_align", False)):
                 _, testset = load_data(
                     dataset_name, data_dir, download=False,
                     preload=sys_cfg.get("preload_data", True))
@@ -359,6 +363,13 @@ class AsyncDFLSimulator:
             from src.barrier_evaluator import BARRIER_INTERVAL
             self._barrier_recorder = BarrierRecorder(result_dir, client_names)
             self._barrier_interval = float(BARRIER_INTERVAL)
+
+        # 通道对齐率分析器 (可选, 指定层 + 指定样本; 参数全部在 channel_alignment.py 顶部常量)
+        self._channel_align_recorder = None
+        self._last_channel_align_time = -float('inf')
+        self._channel_align_deadline_logged = False  # 截止时间首次触发日志标志
+        if analysis_cfg.get("channel_align", False):
+            self._channel_align_recorder = ChannelAlignRecorder(result_dir, client_names)
 
         # BFS 树置换对齐器 (可选, 固定中心节点 + 逐层激活匹配)
         self._bfs_aligner = None
@@ -736,6 +747,10 @@ class AsyncDFLSimulator:
         if self._barrier_recorder is not None:
             self._barrier_recorder.finalize(self.carry_logger)
 
+        # 通道对齐率分析收尾: 最终落盘
+        if self._channel_align_recorder is not None:
+            self._channel_align_recorder.finalize(self.carry_logger)
+
         best_acc, best_acc_time = self.recorder.get_best_avg_acc()
         self.carry_logger.info(
             f"仿真结束 | 事件数={self.event_count} | stats={self.stats} | "
@@ -1099,6 +1114,22 @@ class AsyncDFLSimulator:
                         and t - self._last_vis_time >= BARRIER_VIS_INTERVAL):
                     self._barrier_recorder.visualize(self.carry_logger)
                     self._last_vis_time = t
+
+        # 通道对齐率分析 (按指定间隔采集, 超过截止时间停止)
+        if (self._channel_align_recorder is not None
+                and self.testset is not None):
+            if t >= CHANNEL_ALIGN_DEADLINE:
+                if not self._channel_align_deadline_logged:
+                    self.carry_logger.info(
+                        f"通道对齐率采集截止时间到达 T={t:.2f}s >= "
+                        f"{CHANNEL_ALIGN_DEADLINE}s, 停止收集",
+                        extra={"tag": "通道对齐率"},
+                    )
+                    self._channel_align_deadline_logged = True
+            elif t - self._last_channel_align_time >= CHANNEL_ALIGN_INTERVAL:
+                self._channel_align_recorder.evaluate(
+                    self.clients, self.testset, t, logger=self.carry_logger)
+                self._last_channel_align_time = t
 
     def _get_summary(self) -> dict:
         rounds = [c.get_communication_round() for c in self.clients]

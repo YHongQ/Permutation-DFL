@@ -135,9 +135,14 @@ client_level_ratio:
 #       src/barrier_evaluator.py 开头, 此处仅有 true/false 开关.
 #       若误填 sub-参数且与内置值不一致, 启动时会抛异常退出.
 #       对齐参数 (中心选取权重、匹配算法) 均内置在 src/aligners/ 下, 此处仅有开关.
+# channel_align: 通道对齐率 — 选定客户端对、指定层、同一输入样本的通道相似度占比
+#       (C×C 通道相似矩阵中对角为行最大值的比例); 输出 channel_align_analysis.xlsx.
+#       客户端对/间隔/设备/截止时间, 以及层名与样本数, 均内置在 src/channel_alignment.py
+#       开头常量区 (不进配置文件, 此处仅有 true/false 开关).
 analysis:
   barrier: false                     # 是否记录损失/准确率壁垒
   align: false                      # 是否启用 BFS 树置换对齐 (固定中心节点, 逐层激活匹配)
+  channel_align: false              # 是否记录通道对齐率分析 (参数见 src/channel_alignment.py)
 
 # --- 方法层选择 (增强方法互斥开关, 本文件仅保留此一项方法层配置) ---
 # 与上面的 algorithm (聚合/训练策略) 是两个正交的层次:

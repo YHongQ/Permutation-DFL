@@ -170,6 +170,7 @@ def plot_compare(dir1, dir2, time, pair, output, labels, band) -> None:
         (d1, labels[0], "#1f77b4", "o"),  # 方式1: 蓝, 圆点
         (d2, labels[1], "#d62728", "s"),  # 方式2: 红, 方块
     ]
+    ys = []  # 收集所有将绘制的 y 值, 用于自适应纵轴范围
     for d, label, color, marker in methods:
         alphas = np.array(d["alphas"], dtype=float)
         curves = d["curves"]  # (n_sheets, n_alphas) 或 (1, n_alphas)
@@ -184,16 +185,24 @@ def plot_compare(dir1, dir2, time, pair, output, labels, band) -> None:
                             alpha=0.2, linewidth=0)
             ax.plot(alphas, mean, color=color, marker=marker, markersize=5,
                     label=f"{label} (t≈{d['t_star']:.2f}, n={curves.shape[0]})")
+            ys.extend(upper.tolist())
+            ys.extend(lower.tolist())
         else:
             ax.plot(alphas, curves[0], color=color, marker=marker, markersize=5,
                     label=f"{label} (t≈{d['t_star']:.2f})")
+            ys.extend(curves[0].tolist())
+
+    # 纵轴范围自适应: 贴合数据留小边距, 避免大范围留白; 同时保证 >= 0 (不显示负值)
+    ymin, ymax = min(ys), max(ys)
+    span = ymax - ymin
+    margin = 0.08 * span if span > 1e-9 else max(0.02, 0.05 * (abs(ymax) + 1e-9))
+    ax.set_ylim(bottom=max(0.0, ymin - margin), top=ymax + margin)
 
     ax.set_xlabel("Alpha (Interpolation Coefficient)")
     ax.set_ylabel("Interpolation Model Accuracy")
     # 无标题
     ax.tick_params(axis="both", direction="in")
     ax.grid(True, linestyle="--", alpha=0.5)
-    ax.set_ylim(bottom=0)  # 纵轴范围 >= 0
     ax.legend()
     fig.tight_layout()
     fig.savefig(output, dpi=300)

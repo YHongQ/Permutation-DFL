@@ -33,7 +33,8 @@ from src.record import Recorder
 from src.set_connect_matrix import ConnectivityMatrix
 from src.time_estimator import get_model_size_bytes
 from src.utils import Set_ClientName, Get_ClientID, assign_dataset
-from src.barrier_evaluator import BarrierRecorder, validate_barrier_config
+from src.barrier_evaluator import (BarrierRecorder, validate_barrier_config,
+                                   BARRIER_VIS_INTERVAL, BARRIER_VIS_ENABLED)
 
 
 class EventType(Enum):
@@ -351,6 +352,7 @@ class AsyncDFLSimulator:
         self._barrier_recorder = None
         self._barrier_interval = 0.0
         self._last_barrier_time = -float('inf')
+        self._last_vis_time = -float('inf')  # 壁垒可视化上次触发时间
         self._barrier_deadline_logged = False  # 截止时间首次触发日志标志
         if analysis_cfg.get("barrier", False):
             # 壁垒参数全部从 barrier_evaluator.py 内置常量读取
@@ -730,6 +732,10 @@ class AsyncDFLSimulator:
         self.recorder.finalize(summary)
         self.recorder.visualize()
 
+        # 壁垒评估收尾: 最终落盘 + 统一出图
+        if self._barrier_recorder is not None:
+            self._barrier_recorder.finalize(self.carry_logger)
+
         best_acc, best_acc_time = self.recorder.get_best_avg_acc()
         self.carry_logger.info(
             f"仿真结束 | 事件数={self.event_count} | stats={self.stats} | "
@@ -1088,6 +1094,11 @@ class AsyncDFLSimulator:
                 self._barrier_recorder.evaluate(
                     self.clients, self.testset, t, logger=self.carry_logger)
                 self._last_barrier_time = t
+                # 壁垒可视化: 按远大于采集间隔的固定间隔出图
+                if (BARRIER_VIS_ENABLED
+                        and t - self._last_vis_time >= BARRIER_VIS_INTERVAL):
+                    self._barrier_recorder.visualize(self.carry_logger)
+                    self._last_vis_time = t
 
     def _get_summary(self) -> dict:
         rounds = [c.get_communication_round() for c in self.clients]

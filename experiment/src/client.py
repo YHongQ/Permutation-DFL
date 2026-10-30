@@ -854,6 +854,16 @@ class AsyncDFLClient:
         )
         valid_neighbors = self.mailbox.get_valid_neighbor_info(self._start_time)
 
+        # 防御: 过滤模型文件缺失的邻居 (best-effort 恢复后仍有个别模型可能缺失,
+        # 视为本轮丢包跳过聚合, 与 Gilbert-Elliott / DSpodFL 偶发丢包语义一致)
+        n_before = len(valid_neighbors)
+        valid_neighbors = [nb for nb in valid_neighbors
+                           if nb.model_path and os.path.exists(nb.model_path)]
+        if len(valid_neighbors) != n_before:
+            self.logger.warning(
+                f"DSpodFL: 跳过 {n_before - len(valid_neighbors)} 个模型文件缺失的邻居 "
+                f"(视为丢包, best-effort 降级)", extra={"tag": "DSpodFL"})
+
         if len(valid_neighbors) == 0:
             self.logger.info("无有效邻居模型, 聚合项为零", extra={"tag": "DSpodFL"})
             self._dspodfl_aggr = None
@@ -1522,6 +1532,19 @@ class AsyncDFLClient:
             self.logger.info("无有效邻居模型, 仅用本地模型", extra={"tag": "DFedAvg"})
             return valid_neighbors
 
+        # 防御: 过滤模型文件缺失的邻居 (best-effort 恢复后仍有个别模型可能缺失,
+        # 视为本轮丢包跳过聚合, 与 Gilbert-Elliott / DSpodFL 偶发丢包语义一致)
+        n_before = len(valid_neighbors)
+        valid_neighbors = [nb for nb in valid_neighbors
+                           if nb.model_path and os.path.exists(nb.model_path)]
+        if len(valid_neighbors) != n_before:
+            self.logger.warning(
+                f"DFedAvg: 跳过 {n_before - len(valid_neighbors)} 个模型文件缺失的邻居 "
+                f"(视为丢包, best-effort 降级)", extra={"tag": "DFedAvg"})
+        if len(valid_neighbors) == 0:
+            self.logger.info("有效邻居模型均缺失, 仅用本地模型", extra={"tag": "DFedAvg"})
+            return valid_neighbors
+
         for nb in valid_neighbors:
             # 显示聚合权重: 子集样本数 (若启用) vs 总样本数
             weight_info = ""
@@ -1752,13 +1775,12 @@ class AsyncDFLClient:
         self._total_bytes_sent += num_bytes
 
     # ---------- 断点状态序列化 ----------
-    def get_state(self) -> dict:
+    def get_state(self, mailbox_snapshot_dir: Optional[str] = None) -> dict:
         """序列化客户端全量训练状态 (断点保存用).
 
-        包含: 模型参数 checkpoint、优化器状态 (SGD 动量)、学习率调度状态
-        (_dspodfl_lr)、当前通信轮次/step 进度、已发送轮次、每轮损失/时间、
-        通信量统计、设备异构状态、子集日程与邻居原型缓存、DSpodFL 偶发性
-        采样流与激活状态、信箱 (邻居模型磁盘缓存) 元数据.
+        Args:
+            mailbox_snapshot_dir: 若提供, 将信箱被引用的邻居模型 .pt 物化到该目录,
+                并把元数据中的 model_path 改写为代内路径 (断点自包含, 见 Mailbox).
         """
         dspodfl_state = None
         if self._dspodfl_enabled:
@@ -1800,14 +1822,23 @@ class AsyncDFLClient:
             "cached_neighbor_protos": [p.cpu() for p in self._cached_neighbor_protos],
             "cached_data_sizes": list(self._cached_data_sizes),
             "dspodfl": dspodfl_state,
-            "mailbox": self.mailbox.get_state(),
+            "mailbox": (self.mailbox.get_state(
+                path_map=self.mailbox.snapshot_into(mailbox_snapshot_dir))
+                if mailbox_snapshot_dir is not None
+                else self.mailbox.get_state()),
         }
 
-    def load_state(self, state: dict):
+    def load_state(self, state: dict, mailbox_dir: Optional[str] = None,
+                   logger=None):
         """从 get_state() 字典恢复客户端状态 (断点恢复用).
 
         恢复顺序: 先加载模型参数, 再重建/复用优化器并加载其状态
         (保证优化器动量缓冲区与模型参数正确绑定).
+
+        Args:
+            state: get_state() 产生的字典
+            mailbox_dir: 快照代际的 mailbox 目录 (best-effort 校验/重链用)
+            logger: 可选日志器, 用于信箱缺失降级告警
         """
         # --- 模型参数 ---
         model_state = {k: v.cpu() for k, v in state["model"].items()}
@@ -1863,4 +1894,5 @@ class AsyncDFLClient:
             self._degree_i = int(ds.get("degree_i", 0))
 
         # --- 信箱 (邻居模型磁盘缓存) ---
-        self.mailbox.load_state(state["mailbox"])
+        self.mailbox.load_state(state["mailbox"], mailbox_dir=mailbox_dir,
+                                logger=logger)

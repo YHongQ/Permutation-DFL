@@ -118,6 +118,14 @@ def build_parser() -> argparse.ArgumentParser:
                         dest="checkpoint_interval",
                         type=float, default=None,
                         help="断点周期保存间隔 (秒, 覆盖 checkpoint.interval_seconds)")
+    parser.add_argument("--checkpoint-keep-generations",
+                        "--checkpoint_keep_generations",
+                        dest="checkpoint_keep_generations",
+                        type=int, default=None,
+                        help="断点保留最近几代 (默认 2; 超出窗口的最旧代整体回收)")
+    parser.add_argument("--checkpoint-async", "--checkpoint_async",
+                        dest="checkpoint_async", action="store_true",
+                        help="断点异步写 (后台线程序列化, 降低主循环阻塞)")
     # --- 断点恢复参数 ---
     parser.add_argument("--result-dir", "--result_dir", dest="result_dir",
                         type=str, default=None,
@@ -227,6 +235,13 @@ def main():
     if args.checkpoint_interval is not None:
         config.setdefault("checkpoint", {})["interval_seconds"] = args.checkpoint_interval
         overridden.append("checkpoint.interval_seconds")
+    if args.checkpoint_keep_generations is not None:
+        config.setdefault("checkpoint", {})["keep_generations"] = \
+            args.checkpoint_keep_generations
+        overridden.append("checkpoint.keep_generations")
+    if args.checkpoint_async:
+        config.setdefault("checkpoint", {})["async_write"] = True
+        overridden.append("checkpoint.async_write")
     if overridden:
         print(f"[run] 命令行覆盖参数: {', '.join(overridden)}")
 

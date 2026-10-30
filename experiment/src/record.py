@@ -34,8 +34,9 @@ try:
     _HAS_SNS = True
 except ImportError:
     _HAS_SNS = False
+import time
 import warnings
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Callable
 from openpyxl import Workbook, load_workbook
 
 plt.rcParams["font.sans-serif"] = ["SimHei", "DejaVu Sans"]
@@ -78,6 +79,33 @@ class Recorder:
                              "TrainTime", "CommTime", "TotalTime"])
         # 客户端时间线表 (多 Sheet, 每个 Sheet 对应一个客户端, 追加写入)
         self._init_timeline_workbook()
+
+        # 断点恢复健壮性: 记录各追加型工作簿的表头与重建函数.
+        # 若运行被中断导致 .xlsx 写坏 (zip 损坏), _safe_load_workbook 会将其备份为
+        # .corrupt.<ts>, 之后首个追加调用借此重建该工作簿, 避免恢复时崩溃.
+        self._wb_headers = {
+            self._link_path: ["Time", "mean_Q", "min_Q", "max_Q",
+                              "good_ratio", "dropped_ratio"],
+            self._comm_path: ["Time", "sent", "dropped", "delivered",
+                              "delivery_rate"],
+            self._comm_volume_path: (["Time"]
+                                     + [f"{name}_MBSent" for name in self.client_names]
+                                     + ["TotalMBSent"]),
+            self._round_time_path: ["Time", "ClientID", "ClientName", "Round",
+                                    "TrainTime", "CommTime", "TotalTime"],
+        }
+        self._path_init: Dict[str, Callable[[], None]] = {
+            self._link_path: lambda: self._init_workbook(
+                self._link_path, self._wb_headers[self._link_path]),
+            self._comm_path: lambda: self._init_workbook(
+                self._comm_path, self._wb_headers[self._comm_path]),
+            self._comm_volume_path: lambda: self._init_workbook(
+                self._comm_volume_path, self._wb_headers[self._comm_volume_path]),
+            self._round_time_path: lambda: self._init_workbook(
+                self._round_time_path, self._wb_headers[self._round_time_path]),
+            self._metrics_path: self._init_metrics_workbook,
+            self._timeline_path: self._init_timeline_workbook,
+        }
 
         self.comm_stats = {"total_sent": 0, "total_dropped": 0, "total_delivered": 0}
         self.collect_count = 0
@@ -124,17 +152,38 @@ class Recorder:
         ws.append(headers)
         wb.save(path)
 
+    def _safe_load_workbook(self, path: str):
+        """加载工作簿; 若文件损坏 (被中断写坏) 则备份为 .corrupt.<ts> 并返回 None.
+
+        返回 None 时调用方应走重建逻辑, 避免恢复时因破损 .xlsx 崩溃.
+        """
+        try:
+            return load_workbook(path)
+        except Exception:
+            try:
+                if os.path.exists(path):
+                    corrupt = f"{path}.corrupt_{int(time.time() * 1000)}"
+                    os.replace(path, corrupt)
+            except OSError:
+                pass
+            return None
+
     def _init_timeline_workbook(self):
-        """初始化 client_timeline.xlsx: 每个客户端一个 Sheet (追加写入)."""
+        """初始化 client_timeline.xlsx: 每个客户端一个 Sheet (追加写入).
+
+        断点恢复: 若既有文件被中断写坏, _safe_load_workbook 会备份并重建, 不崩溃.
+        """
         if os.path.exists(self._timeline_path):
-            # 检查是否已包含所有客户端 Sheet
-            wb = load_workbook(self._timeline_path)
-            for name in self.client_names:
-                if name not in wb.sheetnames:
-                    ws = wb.create_sheet(name)
-                    ws.append(["Time", "Event", "Round", "Duration", "Detail"])
-            wb.save(self._timeline_path)
-            return
+            wb = self._safe_load_workbook(self._timeline_path)
+            if wb is not None:
+                # 检查是否已包含所有客户端 Sheet
+                for name in self.client_names:
+                    if name not in wb.sheetnames:
+                        ws = wb.create_sheet(name)
+                        ws.append(["Time", "Event", "Round", "Duration", "Detail"])
+                wb.save(self._timeline_path)
+                return
+            # 损坏已备份, 下面重新创建
         wb = Workbook()
         # 默认 Sheet 改名为第一个客户端
         first_ws = wb.active
@@ -415,13 +464,31 @@ class Recorder:
         self._append_row(self._link_path, row)
 
     def _append_to_sheet(self, path: str, sheet_name: str, row: List):
-        wb = load_workbook(path)
+        wb = self._safe_load_workbook(path)
+        if wb is None:
+            # 文件损坏: 重建对应工作簿 (已备份原文件), 再加载
+            init = self._path_init.get(path)
+            if init is not None:
+                init()
+            wb = self._safe_load_workbook(path)
+            if wb is None:
+                return  # 极端情况: 重建失败则跳过本行, 不阻断训练
+        if sheet_name not in wb.sheetnames:
+            wb.create_sheet(sheet_name)
         ws = wb[sheet_name]
         ws.append(row)
         wb.save(path)
 
     def _append_row(self, path: str, row: List):
-        wb = load_workbook(path)
+        wb = self._safe_load_workbook(path)
+        if wb is None:
+            # 文件损坏: 重建对应工作簿 (已备份原文件), 再加载
+            init = self._path_init.get(path)
+            if init is not None:
+                init()
+            wb = self._safe_load_workbook(path)
+            if wb is None:
+                return  # 极端情况: 重建失败则跳过本行, 不阻断训练
         ws = wb.active
         ws.append(row)
         wb.save(path)

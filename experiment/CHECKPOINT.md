@@ -10,21 +10,43 @@
 ```
 <result_dir>/                          # 例: results/CIFAR10_AlexCifarNet_dsgd_none_20261019_101010/
 ├── checkpoint/
-│   ├── checkpoint.pt                  # 唯一快照文件 (torch.save dict, 原子覆盖写, 控制磁盘占用)
-│   └── inflight/                      # 在途 MODEL_ARRIVE 事件携带的模型 state_dict
-│       └── payload_<seq>.pt           #   按事件 seq 命名; 每次保存替换成功后清理
-│                                       #   本次快照未引用的陈旧文件, 防止无限增长
-├── cache/mailbox_<uuid>/*.pt          # 信箱磁盘缓存 (既有机制, 邻居模型文件, 断点保留复用)
+│   ├── gen_0000/                      # 第 0 代检查点目录 (自包含)
+│   │   ├── checkpoint.pt              #   本代唯一快照文件 (torch.save dict, 原子覆盖写)
+│   │   ├── inflight/                  #   在途 MODEL_ARRIVE 事件携带的模型 state_dict
+│   │   │   └── payload_<seq>.pt       #     按事件 seq 命名, 随本代快照物化
+│   │   └── mailbox/                   #   信箱模型自包含副本 (关键!)
+│   │       └── mb_<sender>_r<round>_t<time>.pt  # 各客户端信箱被引用的邻居模型
+│   ├── gen_0001/                      # 第 1 代检查点目录 (结构同上)
+│   └── ...                            # 仅保留最近 keep_generations 代 (默认 2), 超出整体回收
+├── cache/mailbox_<uuid>/*.pt          # 信箱磁盘缓存 (既有机制, 邻居模型文件; 恢复时优先用
+│                                       #   代际 mailbox/ 副本, 缺失再 best-effort 回退到此)
 ├── CarryLog/*.xlsx                    # 指标/时间线 Excel (既有机制, 追加写, 恢复后续写)
 ├── logs/                              # 既有日志
 └── config.yaml                        # 本次运行的完整配置副本 (恢复时优先加载, 保证配置一致)
 ```
 
+### 1.1 代际自包含设计（修复恢复失败的根因）
+
+早期实现只把信箱模型的**路径元数据**纳入快照，而文件本体存放在易变的
+`cache/mailbox_<uuid>/` 中，由训练主循环在聚合时"聚合并清除"。检查点间隔较长时，
+两次快照之间已发生大量删除，原始运行在快照之后继续训练、删掉被快照引用的文件后才被杀，
+恢复时引用落空 → `FileNotFoundError`（见 `dfed_avg` 加载信箱）。
+
+现改为**自包含代际快照**：每次保存写入一个递增的 `gen_<idx>/` 目录，其中除
+`checkpoint.pt` 与 `inflight/` 外，还把各客户端信箱当前被引用的邻居模型 `.pt`
+**复制/硬链**进本代 `mailbox/`，并把元数据里的 `model_path` 改写为代内路径。这样快照
+不再依赖存活的 `cache/`，恢复时从代际 `mailbox/` 加载，彻底规避"文件已被清除"问题。
+
 - **周期性保存**：按墙钟固定间隔（`checkpoint.interval_seconds`，默认 600s，可用
-  `--checkpoint-interval` 覆盖）覆盖写同一个 `checkpoint.pt`（临时文件 + `os.replace` 原子替换，
-  保存中途被杀则保留上一次完好快照）。
+  `--checkpoint-interval` 覆盖）写入新的 `gen_<idx>/`（临时文件 + `os.replace` 原子替换，
+  保存中途被杀则保留上一次完好代）。
+- **保留窗口**：仅保留最近 `keep_generations` 代（默认 2，可用 `--checkpoint-keep-generations`
+  覆盖），超出窗口的最旧代整体 `shutil.rmtree` 回收，磁盘占用有界。
+- **回退容错**：`--resume` 优先恢复最新代；若最新代损坏/版本不符，自动回退上一可用代。
+- **异步写（可选）**：`--checkpoint-async` 开启后，`torch.save` + 原子替换在后台线程完成，
+  主循环不被序列化阻塞（重叠保存自动跳过，由节流保证不过频）。默认关闭，行为可预测。
 - **清理策略**：训练正常结束（含 deadline_hours / sim_time_limit 停止）后自动删除整个
-  `checkpoint/` 目录；异常中断（KeyboardInterrupt / 进程被杀）时保留最新快照，实现缓存式效果。
+  `checkpoint/` 目录；异常中断（KeyboardInterrupt / 进程被杀）时保留最新代，实现缓存式效果。
 
 ## 2. 快照内容清单（checkpoint.pt）
 
@@ -73,7 +95,7 @@
 | `_local_train_rounds` | 子集动态配比日程轮次 |
 | `_cached_neighbor_protos` / `_cached_data_sizes` | 子集构造的邻居原型缓存 |
 | DSpodFL：`_sporadic_rng` 状态、`_v_i_k`、`_v_ij_k`、`_dspodfl_aggr`、`_dspodfl_d_i`、`_dspodfl_b_ij`、`_local_epochs_k`、`_last_grad_norm`、`_dspodfl_nan_detected`、`_prob_sgd_i` | 双偶发性采样流与链路/客户端激活状态 |
-| Mailbox：`cache_dir`（uuid 子目录）、`_storage`（每个 NeighborInfo 的 sender_id/data_num/recv_time/comm_round/model_path/prototypes/subset_num）、`_received_rounds` | 邻居信箱缓存元数据；磁盘 .pt 文件随结果目录保留，恢复后按 model_path 直接复用 |
+| Mailbox：`cache_dir`（uuid 子目录）、`_storage`（每个 NeighborInfo 的 sender_id/data_num/recv_time/comm_round/model_path/prototypes/subset_num）、`_received_rounds` | 邻居信箱缓存元数据；**保存时信箱被引用的模型 .pt 会随快照物化进本代 `checkpoint/gen_<idx>/mailbox/`，`model_path` 改写为代内路径**；恢复时优先从该代 `mailbox/` 加载，不再依赖易变的 `cache/`（详见 §1.1） |
 
 ### 2.6 在途事件负载（MODEL_ARRIVE 尚未入信箱的模型）
 - 每个 payload 的 `NeighborInfo` 元数据同上；其中内存中的 `model`（nn.Module）以 state_dict
@@ -112,20 +134,29 @@ conda run --no-capture-output -n Py310 python run_experiment.py \
 # 2) 指定输出目录启动（跳过时间戳目录命名，便于已知路径恢复）
 python run_experiment.py --config config/config_default.yaml --result-dir results/my_run
 
-# 3) 异常中断后恢复（自动定位 <result-dir>/checkpoint/checkpoint.pt）
+# 3) 异常中断后恢复（自动定位 <result-dir>/checkpoint/gen_<idx>/checkpoint.pt）
 python run_experiment.py --result-dir results/my_run --resume
+
+# 4) 自定义保留窗口与异步写（降低主循环阻塞）
+python run_experiment.py --result-dir results/my_run \
+    --checkpoint-keep-generations 3 --checkpoint-async
 ```
 
 恢复语义：
 - 恢复时优先加载 `<result-dir>/config.yaml`（运行时的完整配置副本），再套用命令行覆盖；
+- 恢复从最新且校验通过的 `gen_<idx>/` 代继续；若最新代损坏，自动回退上一可用代；
+- 信箱模型从本代 `mailbox/` 加载，**缺失时 best-effort**（同发送者就近重链，仍缺失则
+  视为本轮丢包跳过并告警，而非崩溃），保证恢复必能续跑；
 - 恢复后从断点事件队列继续驱动仿真，训练/采集/通信统计无缝衔接；
-- 正常结束后 `checkpoint/` 自动删除；被杀/中断则保留，供下次 `--resume`。
+- 正常结束后 `checkpoint/` 自动删除；被杀/中断则保留最新代，供下次 `--resume`。
 
 ## 4. 验证
 
 - `python run_checkpoint_verify.py`：端到端验证（test_mode 模拟，无 GPU 可跑）：
-  1. 子进程正常运行并产生周期快照；
-  2. 杀死子进程（模拟异常中断）→ 断言 `checkpoint.pt` 保留；
-  3. `--result-dir ... --resume` 恢复 → 断言从断点续跑至完成、event_count 超过断点值；
-  4. 正常结束 → 断言 `checkpoint/` 已自动清理。
+  1. 子进程正常运行并产生代际周期快照；
+  2. 杀死子进程（模拟异常中断）→ 断言最新代 `checkpoint.pt` 保留；
+  3. **健壮性前置**：删除最新代 `mailbox/` 下一个邻居模型文件（模拟被聚合清除/外部清理）
+     → 断言 `--resume` 仍能续跑完成（best-effort 降级，不再 `FileNotFoundError`）；
+  4. `--result-dir ... --resume` 恢复 → 断言从断点续跑至完成、event_count 超过断点值；
+  5. 正常结束 → 断言 `checkpoint/` 已自动清理。
 - `python -m pytest tests/test_checkpoint.py`：save/restore 状态一致性单测。

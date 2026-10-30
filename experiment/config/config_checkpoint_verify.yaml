@@ -72,3 +72,5 @@ algorithm: "dspodfl"
 checkpoint:
   enabled: true
   interval_seconds: 3
+  keep_generations: 2
+  async_write: false

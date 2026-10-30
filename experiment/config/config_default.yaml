@@ -40,7 +40,7 @@
 #       (如 CIFAR100 0.31@140轮) 不可比, 这是与过去代码对齐的有意行为.
 #       CelebA/IMAGENET 暂不支持 (数据未就绪).
 system:
-  num_client: 10                    # 客户端数量
+  num_client: 20                    # 客户端数量
   num_local_class: -1               # 每客户端本地类别数, -1=全部类别
   non_iid_alpha: 0.5                # Dirichlet Non-IID 浓度参数; 越小越不均匀 (按数据集类别数划分)
   dataset: "SVHN"                # 数据集名称 (见上方配套表)
@@ -49,9 +49,9 @@ system:
   num_round: 80000                    # 每客户端最少要完成的通信轮数 (快设备会跑更多轮, 直至最慢设备达到此值)
   deadline_hours: 200               # 仿真截止时限 (真实运行小时数), 超过则强制停止并保存结果; 0=不限
   sim_time_limit: 0                # 仿真时间上限 (虚拟秒), 事件时间超过则停止并保存结果; 0=不限 (由 num_round 主导)
-  res_root: "results"               # 结果保存根目录
+  res_root: "results-check"               # 结果保存根目录
   connected_matrix_density: 0.3     # 拓扑连接密度 (0-1, 仅 random/spectral_gap)
-  record_train_finish_interval: 2    # 每 N 次 TRAIN_FINISH 触发一次指标采集 (1=每次都采集)
+  record_train_finish_interval: 10    # 每 N 次 TRAIN_FINISH 触发一次指标采集 (1=每次都采集)
   device: "cuda:1"                     # 计算设备 (全局唯一): cpu/cuda/cuda:0
   data_dir: "/mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/Code11/data"               # 数据根目录 (相对路径相对 experiment 目录解析; 服务器可改为绝对路径如 /home/user/data)
   preload_data: true                  # TinyImageNet 内存常驻: 启动时一次性解码全部图像驻留内存 (~1.35GB, ~9s),
@@ -111,7 +111,9 @@ client:
 # 可通过 --result-dir <输出目录> --resume 恢复续跑 (缓存式效果).
 checkpoint:
   enabled: true                    # 是否启用断点保存
-  interval_seconds: 600            # 周期性保存的固定墙钟间隔 (秒); 0=关闭周期保存
+  interval_seconds: 50            # 周期性保存的固定墙钟间隔 (秒); 0=关闭周期保存
+  keep_generations: 2             # 保留最近几代检查点 (超出窗口的最旧代整体回收)
+  async_write: false              # 断点异步写 (后台线程序列化, 降低主循环阻塞)
 
 # --- 实验设置 ---
 experiment:
@@ -152,7 +154,7 @@ client_level_ratio:
 analysis:
   barrier: false                     # 是否记录损失/准确率壁垒
   align: false                      # 是否启用 BFS 树置换对齐 (固定中心节点, 逐层激活匹配)
-  channel_align: true              # 是否记录通道对齐率分析 (参数见 src/channel_alignment.py)
+  channel_align: false              # 是否记录通道对齐率分析 (参数见 src/channel_alignment.py)
 
 # --- 方法层选择 (增强方法互斥开关, 本文件仅保留此一项方法层配置) ---
 # 与上面的 algorithm (聚合/训练策略) 是两个正交的层次:

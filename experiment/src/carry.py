@@ -25,7 +25,7 @@ import torch
 from src.client import AsyncDFLClient
 from src.communication import NeighborInfo
 from src.config_loader import resolve_method
-from src.checkpoint import CheckpointManager
+from src.checkpoint import CheckpointManager, CheckpointIncompatibleError
 from src.data_loader import load_data, load_cifar10, dirichlet_partition, visualize_distribution, save_distribution_excel
 from src.link_quality import LinkQualityModel, GE_TRANSITION_PROB, DROP_PROB
 from src.logger import setup_carry_logger, setup_record_logger, setup_client_logger
@@ -204,9 +204,13 @@ class AsyncDFLSimulator:
         ckpt_interval = float(ckpt_cfg.get("interval_seconds", 600) or 0)
         ckpt_enabled = str(ckpt_cfg.get("enabled", True)).strip().lower() not in (
             "false", "0", "no", "off")
+        ckpt_keep = int(ckpt_cfg.get("keep_generations", 2) or 2)
+        ckpt_async = str(ckpt_cfg.get("async_write", False)).strip().lower() in (
+            "1", "true", "yes", "on")
         self.checkpoint = CheckpointManager(
             result_dir, interval_seconds=ckpt_interval,
-            enabled=ckpt_enabled, logger=self.carry_logger)
+            enabled=ckpt_enabled, logger=self.carry_logger,
+            keep_generations=ckpt_keep, async_write=ckpt_async)
 
         # 算法选择 (DFedAvg / DFedSAM / DSpodFL / DSGD)
         self._algorithm = config.get("algorithm", "dfedavg").lower()
@@ -842,16 +846,20 @@ class AsyncDFLSimulator:
         if diff:
             detail = "; ".join(f"{k}: 断点={v[0]!r} vs 当前={v[1]!r}"
                                for k, v in diff.items())
-            raise ValueError(
+            raise CheckpointIncompatibleError(
                 f"断点配置与当前配置不一致, 拒绝恢复: {detail}\n"
                 f"  请使用与断点相同的配置 (数据集/模型/算法/方法/客户端数/轮数/种子), "
                 f"或改用一致的结果目录.")
 
-    def get_checkpoint_state(self, inflight_dir: str) -> dict:
+    def get_checkpoint_state(self, inflight_dir: str,
+                              mailbox_dir: str) -> dict:
         """序列化仿真器全量状态 (断点保存, 由 CheckpointManager 调用).
 
         Args:
-            inflight_dir: 在途事件内存模型的落盘目录 (checkpoint/inflight/)
+            inflight_dir: 在途事件内存模型的落盘目录 (本代 checkpoint/inflight/)
+            mailbox_dir: 信箱模型物化目录 (本代 checkpoint/mailbox/),
+                各客户端信箱被引用的邻居 .pt 会复制/硬链到此, model_path 改写为
+                代内路径, 使断点自包含、不依赖易变的 cache/mailbox_<uuid>/.
 
         Returns:
             可直接 torch.save 的 state dict (见 CHECKPOINT.md 状态清单)
@@ -892,7 +900,8 @@ class AsyncDFLSimulator:
             },
             "link_quality": self.link_quality.get_state(),
             "client_levels": list(self._client_levels),
-            "clients": [c.get_state() for c in self.clients],
+            "clients": [c.get_state(mailbox_snapshot_dir=mailbox_dir)
+                        for c in self.clients],
             "recorder": self.recorder.get_state(),
             "barrier": {
                 "last_barrier_time": self._last_barrier_time,
@@ -901,11 +910,18 @@ class AsyncDFLSimulator:
             "config_fingerprint": self._config_fingerprint(),
         }
 
-    def load_checkpoint_state(self, state: dict, inflight_dir: str):
+    def load_checkpoint_state(self, state: dict, inflight_dir: str,
+                              mailbox_dir: str = None):
         """从快照恢复仿真器状态 (断点恢复, 由 CheckpointManager 调用).
 
         假设 __init__ 已完成全部确定性初始化 (拓扑/数据划分/日志/对齐器等),
         此处仅用快照覆盖可变状态, 保证与断点前严格衔接.
+
+        Args:
+            state: 快照 state dict
+            inflight_dir: 在途事件模型落盘目录 (本代 checkpoint/inflight/)
+            mailbox_dir: 信箱模型物化目录 (本代 checkpoint/mailbox/), 用于 best-effort
+                校验与重链 (缺失模型视为丢包跳过)
         """
         # 0) 配置一致性校验 (不一致直接报错, 防止静默错配)
         self._validate_fingerprint(state.get("config_fingerprint"))
@@ -915,7 +931,7 @@ class AsyncDFLSimulator:
         current_adj = self.cm.get_adjacency_matrix()
         if saved_adj.shape != current_adj.shape or \
                 not np.array_equal(saved_adj, current_adj):
-            raise ValueError(
+            raise CheckpointIncompatibleError(
                 "断点中的拓扑邻接矩阵与当前初始化结果不一致 "
                 f"({saved_adj.shape} vs {current_adj.shape}), 拒绝恢复.")
 
@@ -927,7 +943,8 @@ class AsyncDFLSimulator:
             raise ValueError(
                 f"断点客户端数 {len(state['clients'])} 与当前 {len(self.clients)} 不一致")
         for client, client_state in zip(self.clients, state["clients"]):
-            client.load_state(client_state)
+            client.load_state(client_state, mailbox_dir=mailbox_dir,
+                              logger=self.carry_logger)
 
         # 5) 记录器内存态 (Excel 文件已落盘, 恢复后续写)
         self.recorder.load_state(state["recorder"])

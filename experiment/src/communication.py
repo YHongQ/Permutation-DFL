@@ -16,6 +16,7 @@
 
 import os
 import shutil
+import glob
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -287,44 +288,149 @@ class Mailbox:
         except (OSError, PermissionError, IOError):
             self._disk_ok = False
 
-    def get_state(self) -> dict:
+    def snapshot_into(self, dest_dir: str) -> Dict[str, str]:
+        """将当前信箱中被引用的邻居模型 .pt 物化 (复制/硬链) 到 dest_dir.
+
+        用于断点自包含: 检查点保存时, 把信箱缓存随快照一起落盘, 使恢复不再依赖
+        易变的 cache/mailbox_<uuid>/ (训练主循环会在聚合时删除其中的旧模型).
+
+        优先使用硬链接 (零拷贝、零额外 GPU/CPU 内存); 跨文件系统或权限不足时
+        回退到 shutil.copy2.
+
+        Args:
+            dest_dir: 目标目录 (本代 checkpoint/gen_<idx>/mailbox/)
+
+        Returns:
+            old_path -> new_path 的映射, 供 get_state(path_map=...) 改写元数据.
+        """
+        os.makedirs(dest_dir, exist_ok=True)
+        mapping: Dict[str, str] = {}
+        for sid, buf in self._storage.items():
+            for info in buf:
+                old = info.model_path
+                if not old or not os.path.isfile(old):
+                    continue
+                base = f"mb_{int(sid)}_r{int(info.comm_round)}_t{info.recv_time:.6f}.pt"
+                new = os.path.join(dest_dir, base)
+                # 极端情况下同 (sender, round, recv_time) 文件名冲突: 追加短随机后缀
+                if os.path.exists(new):
+                    new = os.path.join(
+                        dest_dir,
+                        f"mb_{int(sid)}_r{int(info.comm_round)}_"
+                        f"t{info.recv_time:.6f}_{uuid.uuid4().hex[:4]}.pt")
+                try:
+                    os.link(old, new)
+                except OSError:
+                    try:
+                        shutil.copy2(old, new)
+                    except OSError:
+                        continue  # 复制失败: 该文件不参与本次物化, 恢复时 best-effort 处理
+                mapping[old] = new
+        return mapping
+
+    def get_state(self, path_map: Optional[Dict[str, str]] = None) -> dict:
         """序列化信箱状态 (断点保存用).
 
-        存储结构中的 NeighborInfo 仅序列化元数据; 模型本体在磁盘 .pt 文件中
-        (model_path 指向的缓存文件随结果目录保留), 不随快照重写.
+        若提供 path_map (snapshot_into 返回), 则把 NeighborInfo 的 model_path
+        改写为物化后的代内路径, 使快照自包含; 否则保留原 cache/ 路径.
+
+        Returns:
+            {"cache_dir", "disk_ok", "storage", "received_rounds"}
         """
+        storage = {}
+        for sid, buf in self._storage.items():
+            items = []
+            for info in buf:
+                s = info.get_state()
+                if path_map and s.get("model_path") in path_map:
+                    s["model_path"] = path_map[s["model_path"]]
+                items.append(s)
+            storage[int(sid)] = items
         return {
             "cache_dir": self._cache_dir,
             "disk_ok": self._disk_ok,
-            "storage": {
-                int(sid): [info.get_state() for info in buf]
-                for sid, buf in self._storage.items()
-            },
+            "storage": storage,
             "received_rounds": [list(key) for key in self._received_rounds],
         }
 
-    def load_state(self, state: dict):
-        """从 get_state() 字典恢复信箱 (断点恢复用).
+    def _try_relink(self, info: "NeighborInfo", search_dirs) -> bool:
+        """best-effort: 在 search_dirs 中寻找同发送者的任一模型文件作为替代.
+
+        快照元数据引用的精确文件缺失时 (如被外部清理), 退而求其次用同发送者
+        的最近可用模型继续 (语义上等价于一次普通丢包后的重传), 避免恢复硬失败.
+        仅用于恢复路径, 不影响正常训练.
+        """
+        for d in search_dirs:
+            if not d or not os.path.isdir(d):
+                continue
+            cands = glob.glob(os.path.join(d, f"neighbor_{int(info.sender_id)}_*.pt"))
+            if not cands:
+                cands = glob.glob(os.path.join(d, f"mb_{int(info.sender_id)}_*.pt"))
+            if cands:
+                best = max(cands, key=os.path.getmtime)
+                info.model_path = best
+                return True
+        return False
+
+    def load_state(self, state: dict, mailbox_dir: Optional[str] = None,
+                   logger=None):
+        """从 get_state() 字典恢复信箱 (断点恢复用), 并做 best-effort 校验.
+
+        行为:
+          - 优先绑定到快照代际的 mailbox_dir (本代 checkpoint/gen_<idx>/mailbox/),
+            使恢复后的信箱与快照自包含文件一致; 未提供时回退到快照中的 cache_dir.
+          - 逐 NeighborInfo 校验 model_path 是否存在: 缺失则先尝试就近重链
+            (同发送者替代), 彻底缺失则将该邻居视为本轮丢包跳过 (框架已容忍丢包),
+            仅告警不崩溃, 保证恢复必能续跑.
 
         Args:
-            state: get_state() 产生的字典 (含 cache_dir, 见 restore_cache_dir)
+            state: get_state() 产生的字典
+            mailbox_dir: 快照代际的 mailbox 目录绝对路径 (恢复时由 CheckpointManager 传入)
+            logger: 可选日志器 (carry_logger), 用于输出降级告警
         """
-        # __init__ 会自动创建一个新的 uuid 目录; 恢复时改绑快照中的原目录,
-        # 若新目录为空 (尚未写入任何模型) 则删除, 避免遗留空目录
+        # 恢复时绑定到 __init__ 创建的 *稳定* 工作缓存目录 (cache/mailbox_<uuid>/),
+        # 而 *不* 绑定到可被代际回收删除的 mailbox_dir (checkpoint/gen_<idx>/mailbox/).
+        # 否则恢复后继续训练时发生新 MODEL_ARRIVE, 写盘到已被回收的代际目录会崩溃.
+        # 代际 mailbox 目录仅作为恢复时的"只读源" (已物化的模型在此处, 按绝对路径加载).
         auto_dir = self._cache_dir
-        self.restore_cache_dir(state["cache_dir"])
-        if auto_dir != self._cache_dir and os.path.isdir(auto_dir):
-            try:
-                if not os.listdir(auto_dir):
-                    os.rmdir(auto_dir)
-            except OSError:
-                pass
+        if auto_dir and not os.path.isdir(auto_dir):
+            self.restore_cache_dir(auto_dir)
+
+        # 重链搜索目录: 代际 mailbox 目录 (物化副本) + 原始 cache 目录 + 当前工作缓存
+        orig_cache = state.get("cache_dir")
+        search_dirs = [mailbox_dir, orig_cache, auto_dir]
+
         self._storage = {}
+        dropped = []  # [(sender_id, comm_round, path)]
         for sid, buf in state.get("storage", {}).items():
-            self._storage[int(sid)] = [NeighborInfo.from_state(s) for s in buf]
+            valid = []
+            for s in buf:
+                info = NeighborInfo.from_state(s)
+                if info.model_path and not os.path.exists(info.model_path):
+                    # 缺失: 先就近重链, 失败则丢弃 (视为丢包)
+                    if self._try_relink(info, search_dirs):
+                        valid.append(info)
+                    else:
+                        dropped.append((int(sid), int(info.comm_round),
+                                       info.model_path))
+                        continue
+                valid.append(info)
+            if valid:
+                self._storage[int(sid)] = valid
+
+        # 被丢弃的邻居同步从去重记录中移除, 避免后续重复接收判定错乱
         self._received_rounds = {
             (int(s), int(r)) for s, r in state.get("received_rounds", [])
         }
+        for sid, rnd, _ in dropped:
+            self._received_rounds.discard((sid, rnd))
+
+        if dropped and logger is not None:
+            summary = ", ".join(f"C{sid:05d}/r{rnd}" for sid, rnd, _ in dropped)
+            logger.warning(
+                f"信箱恢复: {len(dropped)} 个邻居模型文件缺失, 视为丢包跳过 "
+                f"(best-effort 降级, 不影响续跑): {summary}",
+                extra={"tag": "断点恢复"})
 
     def get_latest_model(self, sender_id: int) -> Optional[NeighborInfo]:
         """获取指定 sender 的最新模型 (recv_time 最大), 不删除其他模型.

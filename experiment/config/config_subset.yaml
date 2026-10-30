@@ -32,7 +32,7 @@ selection_method: "pm"
 # --- 通信周期长度 T ---
 # 动态配比周期, 客户端本地通信轮次 t 在 [1, T) 区间执行筛选.
 # T < num_round, t >= T 后恢复全量训练直至 num_round 结束.
-T: 100
+T: 150
 
 # --- 自适应初始比例参数 ---
 # ρ₀ⁱ = ρ_min + (ρ_max - ρ_min) · H_normⁱ

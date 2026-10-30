@@ -49,7 +49,7 @@ CHANNEL_ALIGN_INTERVAL = 5
 CHANNEL_ALIGN_DEVICE = "cuda:1"
 
 # ④ 采集截止时间 (仿真秒), 与 barrier 一致; 模拟时间达到后停止收集
-CHANNEL_ALIGN_DEADLINE = 600.0
+CHANNEL_ALIGN_DEADLINE = 2000.0
 
 
 # =====================================================================
@@ -70,7 +70,7 @@ CHANNEL_ALIGN_LAYER = "features.0"
 # 参与前向推理的样本数: 取测试集前 N 个样本 (确定性).
 # 如需特定样本 / 类别, 改此处数值, 或调整下方 _pick_samples() 的取样逻辑
 # (例如按类别均衡取样、或指定固定索引列表).
-CHANNEL_ALIGN_SAMPLES = 1
+CHANNEL_ALIGN_SAMPLES = 10
 
 
 def _resolve_device() -> torch.device:

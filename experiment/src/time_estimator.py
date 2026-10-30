@@ -110,7 +110,7 @@ MODEL_FLOPS = {
     # 为保证 PAN 与基线的仿真训练时长严格可比, 此处与 AlexCifarNet 取同一数值.
     "AlexCifarNetPAN": 1.77e8,
     # LeNet (MNIST/FashionMNIST/EMNIST/QMNIST, 28×28): 实测 fwd+bwd ≈ 2.5e6
-    "LeNet": 2.3e6,
+    "LeNet": 2.3e8,
     # CNN (past_code, 32×32): 实测 fwd+bwd ≈ 9.1e8
     "CNN": 9.1e8,
     # ResNet8 (轻量 CIFAR 骨干, 32×32): 实测 fwd ≈ 7.5e7, fwd+bwd ≈ 2.25e8

@@ -41,7 +41,7 @@ finetune_rounds: 0    # 收尾微调轮数 (论文有 final fine-tuning; 0=不�
 # "bfs":    以全局根节点为锚点 (BFS 式中心对齐的轻量适配). 根由 bfs_root_node
 #           指定; 为 -1 时取样本数量最多的节点构造根. 需调用方在 align_for_merge
 #           传入 client_id / neighbor_ids / sample_counts; 根不可达时回退本地.
-align_target: "medoid"
+align_target: "bfs"
 
 # bfs 模式根节点 ID (-1 = 由样本数量最多的节点自动构造根节点).
 # 仅当 align_target: "bfs" 时生效.

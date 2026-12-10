@@ -1,0 +1,16 @@
+# SVD 方法：SVHN 使用 2026-12_prune 的轻量 SVHNCNN（替代 AlexCifarNet）
+system:
+  dataset: "SVHN"
+  model: "SVHNCNN"
+  num_client: 10
+  num_round: 300
+  deadline_hours: 0
+  sim_time_limit: 0
+  device: "cuda:1"
+client:
+  lr: 0.01
+  batch_size: 128
+  num_local_epoch: 2
+method:
+  name: "svd"
+algorithm: "dfedavg"

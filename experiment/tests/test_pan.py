@@ -70,8 +70,8 @@ def _assert_degenerate_equivalent(baseline, pan_model, x):
 # ======================================================================
 
 def test_valid_method_names():
-    """method.name 枚举为五值; tna 已实现 (不在 UNIMPLEMENTED_METHOD_DOCS 中)."""
-    assert VALID_METHOD_NAMES == ("none", "pan", "subset", "dimat", "tna")
+    """method.name 枚举为六值; tna/svd 均已实现 (不在 UNIMPLEMENTED_METHOD_DOCS 中)."""
+    assert VALID_METHOD_NAMES == ("none", "pan", "subset", "dimat", "tna", "svd")
     assert "tna" not in UNIMPLEMENTED_METHOD_DOCS, \
         "tna 已实现 (见 src/fedpfn/), 不应再列为预留方法"
 

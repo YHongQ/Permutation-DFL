@@ -1,0 +1,21 @@
+# SVD 低秩分解方法配置 (method.name: "svd")
+# 30% 截断: k = ceil(0.3 * min(m,n)); torch.svd_lowrank(q=k+oversample, niter=niter)
+# 时间基准来自 2026-12-09-SVD 在 RTX 4090 cuda:1 上的逐层 median 之和 (ms);
+# 新模型未实测时用 fallback 公式估计, 可用 time_baseline_ms 覆盖。
+rank_ratio: 0.3
+oversample: 10
+niter: 2
+
+# 分解时间仿真: t = base_ms/1000 * (f_ref/f_i) * N(1, noise_std) (裁剪到 noise_clip)
+reference_level: "High"
+time_baseline_ms:
+  AlexCifarNet: 19.4377
+  LeNet: 10.1401
+  ResNet8: 15.6224
+fallback_per_layer_ms: 1.0
+fallback_ms_per_million_params: 10.0
+noise_std: 0.1
+noise_clip: [0.5, 2.0]
+
+log:
+  verbose: true

@@ -11,6 +11,7 @@
   - MLP            : 多层感知机 (28×28, 结构对齐官方 MLPPENet)
   - MLPPAN         : MLP + PAN (所有隐藏 Linear 注入 PE, 输出层不加)
   - CNN            : 32×32 通用 CNN (CIFAR/SVHN)
+  - SVHNCNN        : SVHN 轻量 CNN (32×32, ~9.5 万参数, 来自 2026-12_prune)
   - ResNet8        : 轻量 ResNet (32×32 CIFAR / 64×64 TinyImageNet, 8 个权重层)
   - ResNet8PAN     : ResNet8 + PAN 残差块 (Conv→BN→PE→ReLU, shortcut 也加 PE)
   - MobileNetV2    : CIFAR 适配 MobileNetV2 (32×32×3, 倒残差块, ~350 万参数)
@@ -482,6 +483,44 @@ class CNN(nn.Module):
         x = x.view(x.size(0), -1)
         logits = self.fp_fc(x)
         return logits, x
+
+
+class SVHNCNN(nn.Module):
+    """SVHN 轻量 CNN (复制自 2026-12_prune/models.py, 不引入跨工程依赖).
+
+    3 个 3×3 卷积 + BN + GAP + Linear, 约 9.5 万参数; 输出 raw logits
+    (与 client.py 的 CrossEntropyLoss 配套), 并提供 forward_with_features.
+    """
+
+    supported_dims = {32}
+
+    def __init__(self, num_classes: int = 10, in_channels: int = 3):
+        super().__init__()
+        self.features = nn.Sequential(
+            nn.Conv2d(in_channels, 32, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=2, stride=2),          # 32 -> 16
+            nn.Conv2d(32, 64, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=2, stride=2),          # 16 -> 8
+            nn.Conv2d(64, 128, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(128),
+            nn.ReLU(inplace=True),
+        )
+        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.fc = nn.Linear(128, num_classes)
+
+    def _forward_features(self, x):
+        return torch.flatten(self.pool(self.features(x)), 1)
+
+    def forward(self, x):
+        return self.fc(self._forward_features(x))
+
+    def forward_with_features(self, x):
+        feat = self._forward_features(x)
+        return self.fc(feat), feat
 
 
 class _ResNet8BasicBlock(nn.Module):
@@ -977,6 +1016,8 @@ def init_model(model_name: str, num_class: int, image_channel: int,
         model = MLPPAN(pan_cfg=pan_cfg, num_classes=num_class)
     elif model_name == "CNN":
         model = CNN(num_classes=num_class, in_channels=image_channel)
+    elif model_name in ("SVHNCNN", "SVHN_CNN"):
+        model = SVHNCNN(num_classes=num_class, in_channels=image_channel)
     elif model_name == "ResNet8":
         model = ResNet8(num_classes=num_class)
     elif model_name == "ResNet8PAN":

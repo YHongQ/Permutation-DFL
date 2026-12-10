@@ -1,0 +1,17 @@
+# SVD 方法：CIFAR100 使用 VGG16_bn（替代过简单的 ResNet8 / AlexCifarNet）
+system:
+  dataset: "CIFAR100"
+  model: "VGG16_bn"
+  num_client: 10
+  num_round: 300
+  deadline_hours: 0
+  sim_time_limit: 0
+  device: "cuda:1"
+client:
+  lr: 0.1
+  batch_size: 128
+  num_local_epoch: 2
+  weight_decay: 0.0005
+method:
+  name: "svd"
+algorithm: "dfedavg"

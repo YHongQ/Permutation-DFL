@@ -24,11 +24,13 @@ from src.sam_optimizer import SAM, ASAM
 from src.communication import Mailbox, NeighborInfo
 from src.models import init_model
 from src.time_estimator import (
-    estimate_compute_time,
+    estimate_compute_time, estimate_svd_time,
     get_device_frequency, get_model_size_bytes, HETEROGENEITY_RANGE,
 )
 from src.utils import Set_ClientName, assign_dataset
 from src.fedpfn import apply_gradient_mask
+from src.svd import (average_factors, decompose_state_dict, factors_byte_size,
+                     factors_to_model, factors_to_state_dict)
 from typing import List, Optional, Tuple
 from src.logger import get_null_logger
 
@@ -80,6 +82,13 @@ class AsyncDFLClient:
         self._current_sim_time = 0.0      # 由模拟器在 TRAIN_START 前同步
         self._fedpfn_base_mask = None
         self._fedpfn_active_mask_for_batch = None
+
+        # SVD 低秩分解方法 (可选, 由 config 的 svd 段自动注入; 通过
+        # method.name="svd" 开启, 细节参数来自 config/config_svd.yaml)
+        svd_node = config.get("svd") or {}
+        self._svd_enabled = bool(svd_node.get("enabled", False))
+        self._svd_cfg: Optional[dict] = svd_node.get("params") if self._svd_enabled else None
+        self._last_svd_time = 0.0
 
         # 独立 init_seed（DFL 标准设定: 各客户端初始权重不同）
         if init_seed is not None:
@@ -601,6 +610,104 @@ class AsyncDFLClient:
             extra={"tag": "DIMAT配置"},
         )
 
+    def set_svd_config(self, svd_cfg: dict, enabled: bool):
+        """设置 SVD 低秩分解配置 (由 config 的 svd 段自动注入).
+
+        仅校验并规范化超参; 不改变模型结构, 也不改变通信时间模拟口径.
+        """
+        from src.svd import SVDConfig
+
+        self._svd_enabled = enabled
+        self._svd_cfg = svd_cfg if enabled else None
+        if not enabled:
+            return
+        cfg = SVDConfig.from_dict(self._svd_cfg or {})
+        self._svd_cfg = cfg.to_dict()
+        self.logger.info(
+            f"SVD 已启用 | {cfg.describe()}",
+            extra={"tag": "SVD配置"},
+        )
+
+    def decompose_to_svd(self) -> dict:
+        """把当前本地模型分解为低秩因子, 供本轮发送。"""
+        if not self._svd_enabled:
+            return {}
+        # train() 结束会把模型移回 CPU; 分解放到计算设备执行 (VGG 等大模型尤甚)
+        self._model.to(self._device)
+        factors = decompose_state_dict(self._model, self._svd_cfg or {})
+        self._svd_factors_for_send = factors
+        self._last_svd_factor_bytes = factors_byte_size(factors)
+        self.logger.info(
+            f"SVD 分解完成 | R={self.get_communication_round()} | "
+            f"layers={len(factors['matrices'])} | "
+            f"factor_bytes={self._last_svd_factor_bytes}",
+            extra={"tag": "SVD分解"},
+        )
+        return factors
+
+    def get_svd_factors(self):
+        """取本轮待发送的因子 (由 decompose_to_svd 生成)。"""
+        return getattr(self, "_svd_factors_for_send", None)
+
+    def load_neighbor_factors(self, info: NeighborInfo):
+        """从邻居 NeighborInfo 读取因子 dict。"""
+        return info.load_svd_factors()
+
+    def svd_aggregate(self):
+        """对 U/S/V 因子按样本数加权平均, 还原权重后替换本地模型。
+
+        与 dfed_avg 共用同一套邻居筛选/权重口径; 通信时间模拟不受影响。
+        """
+        if not self._svd_enabled:
+            return []
+        valid = self.mailbox.get_valid_neighbor_info(self._start_time)
+        n_before = len(valid)
+        valid = [nb for nb in valid
+                 if nb.model_path and os.path.exists(nb.model_path)
+                 and nb.svd_factor_path and os.path.exists(nb.svd_factor_path)]
+        if len(valid) != n_before:
+            self.logger.warning(
+                f"SVD: 跳过 {n_before - len(valid)} 个因子文件缺失的邻居 (视为丢包)",
+                extra={"tag": "SVD聚合"},
+            )
+        if not valid:
+            self.logger.info("SVD: 无有效邻居因子, 仅用本地模型", extra={"tag": "SVD聚合"})
+            return valid
+
+        local_weight = (self.get_real_trainset_size()
+                        if self._aggregation_weight == "subset"
+                        else self._trainsetSize)
+        factor_list = [decompose_state_dict(self._model, self._svd_cfg or {})]
+        weight_list = [local_weight]
+        for nb in valid:
+            fac = nb.load_svd_factors()
+            if fac is None:
+                continue
+            factor_list.append(fac)
+            weight_list.append(nb.subset_num if (self._aggregation_weight == "subset"
+                                                 and nb.subset_num is not None)
+                               else nb.data_num)
+        if len(factor_list) == 1:
+            return valid
+
+        averaged = average_factors(factor_list, weight_list)
+        state = factors_to_state_dict(averaged, self._model.state_dict())
+        self._model.load_state_dict(state)
+        self._model.to(self._device)
+        self._optimizer = torch.optim.SGD(
+            self._model.parameters(), lr=self._lr,
+            momentum=self._momentum, weight_decay=self._weight_decay)
+
+        for nb in valid:
+            nb.release_model()
+        self.logger.info(
+            f"SVD 聚合完成 | neighbors={len(factor_list)-1} | "
+            f"weight_mode={self._aggregation_weight} | "
+            f"weights={[int(w) for w in weight_list]}",
+            extra={"tag": "SVD聚合"},
+        )
+        return valid
+
     # ---------- SAM Minimizer ----------
     def _create_sam_minimizer(self, optimizer):
         """创建 SAM/ASAM Minimizer 实例.
@@ -884,7 +991,12 @@ class AsyncDFLClient:
         neighbor_models_on_device = []
         try:
             for nb in valid_neighbors:
-                nb_model_cpu = nb.load_model()
+                if self._svd_enabled and nb.svd_factor_path and os.path.exists(nb.svd_factor_path):
+                    # svd 方法: 先把收到的因子还原为权重, 再走原有 DSpodFL gossip
+                    factors = nb.load_svd_factors()
+                    nb_model_cpu = factors_to_model(factors, self._model) if factors else nb.load_model()
+                else:
+                    nb_model_cpu = nb.load_model()
                 nb_model_cpu.to(self._device)
                 neighbor_models_on_device.append(nb_model_cpu)
 
@@ -1121,6 +1233,45 @@ class AsyncDFLClient:
         if num_samples <= 0:
             return float(np.random.normal(self._train_time_mean, self._train_time_std))
         return 0.0
+
+    def simulate_svd_time(self) -> float:
+        """估算本轮训练后 30% 截断 SVD 分解耗时 (秒).
+
+        仅 svd 方法启用时返回非零; DSpodFL v_i(k)=0 (本轮不训练) 时返回 0.
+        时间基准来自 RTX 4090 实测, 按设备等级/异构因子缩放并做高斯采样;
+        与通信时间模拟无关.
+        """
+        if not self._svd_enabled:
+            self._last_svd_time = 0.0
+            return 0.0
+        if self._dspodfl_enabled and getattr(self, "_v_i_k", 1) == 0:
+            # 本轮不训练则不分解; 必须清空上一轮缓存, 否则 _handle_train_finish
+            # 会把旧值当作本轮 SVD 时间写入记录.
+            self._last_svd_time = 0.0
+            return 0.0
+        num_layers = 0
+        decomposed_params = 0
+        for module in self._model.modules():
+            if isinstance(module, (nn.Conv2d, nn.Linear)):
+                num_layers += 1
+                decomposed_params += module.weight.numel()
+        t = estimate_svd_time(
+            model_name=self._model_name,
+            compute_level=self._compute_level,
+            heterogeneity_factor=self._heterogeneity_factor,
+            svd_cfg=self._svd_cfg,
+            image_dim=self._image_dim,
+            num_layers=num_layers,
+            decomposed_params=decomposed_params,
+        )
+        self._last_svd_time = t
+        self.logger.info(
+            f"SVD 分解时间估算 | model={self._model_name} | "
+            f"level={self._compute_level} | f={self._device_frequency/1e9:.2f}GHz | "
+            f"hetero={self._heterogeneity_factor:.4f} | T_svd={t:.6f}s",
+            extra={"tag": "SVD时间"},
+        )
+        return t
 
     # ---------- 训练 ----------
     def _apply_lr_schedule(self):
@@ -1818,6 +1969,10 @@ class AsyncDFLClient:
             "transport_level": self._transport_level,
             "device_frequency": self._device_frequency,
             "heterogeneity_factor": self._heterogeneity_factor,
+            "svd_enabled": self._svd_enabled,
+            "svd_cfg": self._svd_cfg,
+            "last_svd_time": self._last_svd_time,
+            "last_svd_factor_bytes": getattr(self, "_last_svd_factor_bytes", 0),
             "local_train_rounds": self._local_train_rounds,
             "cached_neighbor_protos": [p.cpu() for p in self._cached_neighbor_protos],
             "cached_data_sizes": list(self._cached_data_sizes),
@@ -1867,6 +2022,10 @@ class AsyncDFLClient:
         self._transport_level = state["transport_level"]
         self._device_frequency = float(state["device_frequency"])
         self._heterogeneity_factor = float(state["heterogeneity_factor"])
+        self._svd_enabled = bool(state.get("svd_enabled", self._svd_enabled))
+        self._svd_cfg = state.get("svd_cfg", self._svd_cfg)
+        self._last_svd_time = float(state.get("last_svd_time", 0.0))
+        self._last_svd_factor_bytes = int(state.get("last_svd_factor_bytes", 0))
 
         # --- 子集日程与邻居原型缓存 ---
         self._local_train_rounds = int(state.get("local_train_rounds", 0))

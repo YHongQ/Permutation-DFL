@@ -49,6 +49,9 @@ class NeighborInfo:
     model_path: str = ""
     prototypes: Optional[torch.Tensor] = field(compare=False, default=None)
     subset_num: Optional[int] = field(compare=False, default=None)
+    # SVD 方法: 发送的因子 dict (接收后落盘并置 None), 以及落盘路径
+    svd_factors: Optional[dict] = field(compare=False, default=None)
+    svd_factor_path: str = ""
 
     def __post_init__(self):
         if self.data_num <= 0:
@@ -65,6 +68,7 @@ class NeighborInfo:
             "model_path": self.model_path,
             "prototypes": (self.prototypes.cpu() if self.prototypes is not None else None),
             "subset_num": self.subset_num,
+            "svd_factor_path": self.svd_factor_path,
         }
 
     @classmethod
@@ -78,6 +82,7 @@ class NeighborInfo:
             model_path=str(state.get("model_path", "")),
             prototypes=state.get("prototypes"),
             subset_num=state.get("subset_num"),
+            svd_factor_path=str(state.get("svd_factor_path", "")),
         )
         return info
 
@@ -94,6 +99,12 @@ class NeighborInfo:
             raise TypeError(f"缓存文件不是 nn.Module: {type(model)}")
         return model
 
+    def load_svd_factors(self) -> Optional[dict]:
+        """从伴随 .pt 文件加载 SVD 因子 (CPU)."""
+        if not self.svd_factor_path or not os.path.exists(self.svd_factor_path):
+            return None
+        return torch.load(self.svd_factor_path, map_location='cpu', weights_only=True)
+
     def release_model(self):
         """删除磁盘上的模型文件, 释放磁盘空间.
 
@@ -106,6 +117,11 @@ class NeighborInfo:
                 os.remove(self.model_path)
             except OSError:
                 pass  # 权限不足时忽略, 由 clear_all 兜底
+        if self.svd_factor_path and os.path.exists(self.svd_factor_path):
+            try:
+                os.remove(self.svd_factor_path)
+            except OSError:
+                pass
 
 
 class Mailbox:
@@ -173,8 +189,9 @@ class Mailbox:
         # 去重检查: 同一发送者的同一轮次模型只接收一次
         dedup_key = (info.sender_id, info.comm_round)
         if dedup_key in self._received_rounds:
-            # 重复模型, 释放 model 引用后跳过
+            # 重复模型, 释放 model/因子引用后跳过
             info.model = None
+            info.svd_factors = None
             return
         self._received_rounds.add(dedup_key)
 
@@ -188,6 +205,17 @@ class Mailbox:
                 info.model_path = filepath
             except (OSError, IOError):
                 info.model_path = ""
+        # SVD 因子落盘 (伴随模型文件的 .svd.pt), 与模型一样不在内存持有
+        if info.svd_factors is not None and self._disk_ok:
+            base = info.model_path or self._make_path(info.sender_id, info.recv_time)
+            factor_path = base + ".svd.pt"
+            try:
+                torch.save(info.svd_factors, factor_path)
+                info.svd_factor_path = factor_path
+            except (OSError, IOError):
+                info.svd_factor_path = ""
+        info.svd_factors = None
+
         # 无论是否保存成功, 释放 model 对象 (CPU 内存) — 信箱为纯落盘缓存
         info.model = None
         self._storage.setdefault(info.sender_id, []).append(info)

@@ -159,7 +159,7 @@ analysis:
 # --- 方法层选择 (增强方法互斥开关, 本文件仅保留此一项方法层配置) ---
 # 与上面的 algorithm (聚合/训练策略) 是两个正交的层次:
 #   algorithm  = 怎么聚合与更新 (dfedavg / dfedsam / dspodfl / dsgd)
-#   method     = 用哪种增强手段 (none / pan / subset / dimat / tna)
+#   method     = 用哪种增强手段 (none / pan / subset / dimat / tna / svd)
 # 可选值 (name 字段, 大小写不敏感):
 #   "none"  : 不使用增强方法 (默认生效)
 #   "pan"   : PAN 位置感知神经元 — 自动切换为带位置编码的模型变体,
@@ -173,6 +173,10 @@ analysis:
 #   "tna"   : TNA-PFN 训练时神经元对齐 + 固定神经元锚点 (TPAMI 2026, Li et al.),
 #             不修改模型结构、不加通信字节; 细节参数见 config/config_tna.yaml;
 #             内部实现模块为 src/fedpfn/ (FedPFN 命名); 与四种 algorithm 正交可组合
+#   "svd"   : 30% 截断 SVD 低秩分解 — 训练后对 Conv/Linear 权重做 U/S/V 分解,
+#             传输分解因子, 聚合端对因子加权平均后还原权重; 分解耗时按设备异构
+#             与高斯采样计入仿真时间, 传输时间模拟保持不变; 参数见 config/config_svd.yaml
+#             与四种 algorithm 均可组合 (dspodfl 走还原权重后的原有 gossip 路径)
 # 解析规则 (详见 src/config_loader.py::resolve_method):
 #   1) method.name 取值合法即生效; dimat/tna 为已完整实现的方法, 直接加载其
 #      细节参数 (config/config_dimat.yaml / config/config_tna.yaml) 并生效;
@@ -188,6 +192,7 @@ method:
   # name: "pan"
   # name: "dimat"
   # name: "tna"
+  # name: "svd"
 
 # --- 算法选择 ---
 # 通过修改 algorithm 字段即可切换不同算法:

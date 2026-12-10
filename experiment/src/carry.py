@@ -337,6 +337,22 @@ class AsyncDFLSimulator:
                 extra={"tag": "算法选择"},
             )
 
+        # SVD 30% 截断低秩分解 (与四种 algorithm 均可组合)
+        self._svd_enabled = bool(self.config.get("svd", {}).get("enabled", False))
+        self._svd_cfg = (self.config.get("svd", {}).get("params")
+                         if self._svd_enabled else None)
+        if self._svd_enabled and self._svd_cfg is not None:
+            from src.svd import SVDConfig
+            svd_out = os.path.join(self.result_dir, "config_svd.yaml")
+            SVDConfig.from_dict(self._svd_cfg).save_yaml(svd_out)
+            self.carry_logger.info(
+                f"方法: SVD 30%截断低秩分解 | rank_ratio={self._svd_cfg.get('rank_ratio')} | "
+                f"noise_std={self._svd_cfg.get('noise_std')} | "
+                f"分解时间按设备异构计入训练后, 通信时间模拟不变 | "
+                f"配置已输出到 {svd_out}",
+                extra={"tag": "算法选择"},
+            )
+
         # 客户端
         self._init_clients()
         level_dist = {lv: self._client_levels.count(lv) for lv in ["Low", "Medium", "High"]}
@@ -536,6 +552,7 @@ class AsyncDFLSimulator:
         self.seq_counter = 0
         self.event_count = 0
         self.stats = {"TRAIN_START": 0, "TRAIN_FINISH": 0, "MODEL_ARRIVE": 0, "RECORD": 0}
+        self._svd_time_samples = []  # (svd_time, train_time) 每轮记录, 供汇总统计
         self._train_finish_count = 0
 
         # 初始化事件
@@ -616,6 +633,10 @@ class AsyncDFLSimulator:
             # 此处调用不重建模型, 仅用于校验与日志)
             if self._tna_enabled and self._tna_cfg is not None:
                 client.set_fedpfn_config(self._tna_cfg, enabled=True)
+
+            # SVD: 显式注入配置 (客户端初始化时已读取同一份参数)
+            if self._svd_enabled and self._svd_cfg is not None:
+                client.set_svd_config(self._svd_cfg, enabled=True)
 
             if not self.test_mode:
                 name = Set_ClientName(i)
@@ -1029,8 +1050,11 @@ class AsyncDFLSimulator:
             client.sample_sporadic_indicators(neighbors)
             client.dspodfl_avg()
         else:
-            # DFedAvg 聚合信箱
-            client.dfed_avg()
+            # DFedAvg 聚合信箱; svd 方法先对因子加权平均再还原权重
+            if self._method == "svd":
+                client.svd_aggregate()
+            else:
+                client.dfed_avg()
 
         # 训练时间估算
         if self._dspodfl_enabled:
@@ -1053,6 +1077,26 @@ class AsyncDFLSimulator:
         else:
             train_time = client.simulate_train_time()
 
+        # SVD 方法: 在训练时间之后追加分解时间估计 (通信时间模拟保持不变).
+        # TRAIN_FINISH 事件因此发生在 train_time + svd_time 之后, 采集点自动包含该开销.
+        svd_time = client.simulate_svd_time() if self._method == "svd" else 0.0
+        if svd_time > 0:
+            client._last_svd_time = svd_time
+            self._svd_time_samples.append((svd_time, train_time))
+            self.carry_logger.info(
+                f"[SVD_TIME] {client.get_client_name()} R{client.get_communication_round()} | "
+                f"train={train_time:.6f}s | svd={svd_time:.6f}s | "
+                f"svd/train={svd_time/train_time if train_time > 0 else 0:.3f}× | "
+                f"level={client._compute_level} | hetero={client._heterogeneity_factor:.4f}",
+                extra={"tag": "SVD时间"},
+            )
+            self.client_loggers[event.client_id].info(
+                f"[SVD_TIME] R{client.get_communication_round()} | "
+                f"train={train_time:.6f}s | svd={svd_time:.6f}s | "
+                f"ratio={svd_time/train_time if train_time > 0 else 0:.3f}×",
+                extra={"tag": "SVD时间"},
+            )
+
         # TNA-PFN (FedPFN): 同步当前虚拟时间, 客户端据此取本轮掩码版本
         if getattr(client, "_fedpfn_enabled", False):
             client._current_sim_time = event.time
@@ -1065,7 +1109,7 @@ class AsyncDFLSimulator:
             client.train(test_mode=self.test_mode)
         client._last_train_time = train_time
         self._push_event(Event(
-            time=event.time + train_time, priority=EventType.TRAIN_FINISH.value, seq=0,
+            time=event.time + train_time + svd_time, priority=EventType.TRAIN_FINISH.value, seq=0,
             etype=EventType.TRAIN_FINISH, client_id=event.client_id))
         self.stats["TRAIN_START"] += 1
 
@@ -1073,18 +1117,22 @@ class AsyncDFLSimulator:
         client = self.clients[event.client_id]
         cur_round = client.get_communication_round()
         train_time = getattr(client, "_last_train_time", 0.0)
+        svd_time = getattr(client, "_last_svd_time", 0.0) if self._method == "svd" else 0.0
+        phase_time = train_time + svd_time
         self.carry_logger.info(
             f"[TRAIN_FINISH] Client={client.get_client_name()} | Round={cur_round} | "
-            f"Time={event.time:.4f} | train_time={train_time:.4f}s",
+            f"Time={event.time:.4f} | train_time={train_time:.4f}s | svd_time={svd_time:.4f}s",
             extra={"tag": "训练完成"},
         )
         self.client_loggers[event.client_id].info(
-            f"[TRAIN_FINISH] Round={cur_round} | Time={event.time:.4f} | train_time={train_time:.4f}s",
+            f"[TRAIN_FINISH] Round={cur_round} | Time={event.time:.4f} | "
+            f"train_time={train_time:.4f}s | svd_time={svd_time:.4f}s",
             extra={"tag": "训练完成"},
         )
         self.recorder.record_timeline(
             client.get_client_name(), event.time, "TRAIN_FINISH",
-            cur_round, train_time, f"训练耗时 {train_time:.4f}s")
+            cur_round, phase_time,
+            f"训练耗时 {train_time:.4f}s + SVD分解 {svd_time:.4f}s")
 
         # 去重: 同一轮次只广播一次
         if client.has_sent_round(cur_round):
@@ -1106,6 +1154,10 @@ class AsyncDFLSimulator:
         if self._dspodfl_enabled:
             gradient_state = getattr(client, "_dspodfl_gradient", None)
             client.dspodfl_update(gradient_state=gradient_state)
+
+        # SVD 方法: 训练完成后分解当前权重, 发送 U/S/V 因子 (接收端落盘).
+        # 注意: 通信时间模拟仍按完整模型大小计算, 不随因子大小变化.
+        svd_factors = client.decompose_to_svd() if self._method == "svd" else None
 
         # P2P 广播: 向所有邻居广播
         neighbors = self.cm.get_neighbors(event.client_id)
@@ -1178,6 +1230,7 @@ class AsyncDFLSimulator:
                 prototypes=(copy.deepcopy(client_prototypes).cpu()
                             if client_prototypes is not None else None),
                 subset_num=client.get_real_trainset_size(),
+                svd_factors=svd_factors,
             )
             self._push_event(Event(
                 time=arrive_time, priority=EventType.MODEL_ARRIVE.value, seq=0,
@@ -1214,12 +1267,15 @@ class AsyncDFLSimulator:
             time=event.time, client_id=event.client_id,
             client_name=client.get_client_name(), round_num=cur_round,
             train_time=train_time, comm_time=total_comm_delay,
-            dspodfl_transmission_time=dspodfl_transmission_time)
+            dspodfl_transmission_time=dspodfl_transmission_time,
+            svd_time=svd_time)
 
         self.carry_logger.info(
             f"[ROUND_TIME] {client.get_client_name()} R{cur_round} | "
-            f"train={train_time:.4f}s | comm={total_comm_delay:.4f}s | "
-            f"total={train_time + total_comm_delay:.4f}s",
+            f"train={train_time:.4f}s | svd={svd_time:.4f}s | "
+            f"svd/train={svd_time/train_time if train_time > 0 else 0:.3f}× | "
+            f"comm={total_comm_delay:.4f}s | "
+            f"total={phase_time + total_comm_delay:.4f}s",
             extra={"tag": "轮次时间"},
         )
 
@@ -1374,6 +1430,20 @@ class AsyncDFLSimulator:
                     self.clients, self.testset, t, logger=self.carry_logger)
                 self._last_channel_align_time = t
 
+    def _svd_time_stats(self) -> dict:
+        """SVD 分解时间估计的汇总统计 (秒, 不含通信时间)."""
+        samples = getattr(self, "_svd_time_samples", [])
+        if not samples:
+            return {"sample_count": 0}
+        svd_vals = [s for s, _ in samples]
+        ratios = [s / t if t > 0 else 0.0 for s, t in samples]
+        return {
+            "sample_count": len(samples),
+            "svd_mean_s": round(sum(svd_vals) / len(svd_vals), 6),
+            "svd_max_s": round(max(svd_vals), 6),
+            "svd_train_ratio_mean": round(sum(ratios) / len(ratios), 4),
+        }
+
     def _get_summary(self) -> dict:
         rounds = [c.get_communication_round() for c in self.clients]
         # 通信量汇总 (MB)
@@ -1413,6 +1483,9 @@ class AsyncDFLSimulator:
             "sam_cfg": self._sam_cfg if self._algorithm == "dfedsam" else None,
             "dspodfl_enabled": self._dspodfl_enabled,
             "dspodfl_cfg": self._dspodfl_cfg if self._dspodfl_enabled else None,
+            "svd_enabled": self._svd_enabled,
+            "svd_cfg": self._svd_cfg if self._svd_enabled else None,
+            "svd_time_stats": self._svd_time_stats(),
             "total_events": self.event_count,
             "event_stats": self.stats,
             "comm_stats": self.recorder.comm_stats,

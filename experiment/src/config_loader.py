@@ -16,9 +16,11 @@ import yaml
 #           参数见 config/config_dimat.yaml; 宿主算法仅 dfedavg/dsgd
 # "tna"   : TNA-PFN 训练时神经元对齐 + 固定神经元锚点 (TPAMI 2026, Li et al.),
 #           参数见 config/config_tna.yaml; 内部实现模块为 src/fedpfn/ (FedPFN 命名)
+# "svd"   : 30% 截断 SVD 低秩分解, 传输 U/S/V 因子并在聚合端还原;
+#           参数见 config/config_svd.yaml; 内部实现模块为 src/svd/
 # 扩展新方法: 在下方 UNIMPLEMENTED_METHOD_DOCS 之外的名字, 需新增
 #            config/config_<name>.yaml + 在 resolve_method 中补充自动设置分支.
-VALID_METHOD_NAMES = ("none", "pan", "subset", "dimat", "tna")
+VALID_METHOD_NAMES = ("none", "pan", "subset", "dimat", "tna", "svd")
 
 # 已注册但尚未实现的方法 -> 实现文档路径提示 (启动时抛 NotImplementedError,
 # 避免静默退化为无增强的基线, 参见 resolve_method).
@@ -112,10 +114,12 @@ def resolve_method(config: dict) -> str:
     subset_cfg = config.get("subset_construct", {}) or {}
     dimat_cfg_node = config.get("dimat", {}) or {}
     tna_cfg_node = config.get("tna", {}) or {}
+    svd_cfg_node = config.get("svd", {}) or {}
     pan_enabled = _get_bool(pan_cfg, "enabled", False)
     subset_enabled = _get_bool(subset_cfg, "enabled", False)
     dimat_enabled = _get_bool(dimat_cfg_node, "enabled", False)
     tna_enabled = _get_bool(tna_cfg_node, "enabled", False)
+    svd_enabled = _get_bool(svd_cfg_node, "enabled", False)
 
     if explicit_name not in VALID_METHOD_NAMES:
         raise ValueError(
@@ -124,7 +128,8 @@ def resolve_method(config: dict) -> str:
             f"  - pan   : PAN 位置感知神经元 (参数见 config/config_pan.yaml)\n"
             f"  - subset: 子集构造 (参数见 config/config_subset.yaml)\n"
             f"  - dimat : DIMAT 去中心化迭代合并-训练 (参数见 config/config_dimat.yaml)\n"
-            f"  - tna   : TNA-PFN 训练时神经元对齐+固定神经元锚点 (参数见 config/config_tna.yaml)"
+            f"  - tna   : TNA-PFN 训练时神经元对齐+固定神经元锚点 (参数见 config/config_tna.yaml)\n"
+            f"  - svd   : 30% 截断 SVD 低秩分解 (参数见 config/config_svd.yaml)"
         )
 
     # 预留方法 (已注册未实现): 明确报错, 避免静默退化为无增强基线.
@@ -141,7 +146,8 @@ def resolve_method(config: dict) -> str:
         legacy_on = [name for name, on in (("pan", pan_enabled),
                                            ("subset", subset_enabled),
                                            ("dimat", dimat_enabled),
-                                           ("tna", tna_enabled)) if on]
+                                           ("tna", tna_enabled),
+                                           ("svd", svd_enabled)) if on]
         if len(legacy_on) > 1:
             raise ValueError(
                 f"多种增强方法同时被开启 ({', '.join(legacy_on)}), 方法层互斥.\n"
@@ -155,7 +161,8 @@ def resolve_method(config: dict) -> str:
         name = explicit_name
         # method.name 优先级最高, 冲突时覆盖旧开关并告警
         legacy_conflicts = {"pan": pan_enabled, "subset": subset_enabled,
-                            "dimat": dimat_enabled, "tna": tna_enabled}
+                            "dimat": dimat_enabled, "tna": tna_enabled,
+                            "svd": svd_enabled}
         for other, on in legacy_conflicts.items():
             if on and other != name:
                 warnings.warn(
@@ -168,6 +175,7 @@ def resolve_method(config: dict) -> str:
     config.setdefault("subset_construct", {})["enabled"] = (name == "subset")
     config.setdefault("dimat", {})["enabled"] = (name == "dimat")
     config.setdefault("tna", {})["enabled"] = (name == "tna")
+    config.setdefault("svd", {})["enabled"] = (name == "svd")
 
     if name == "pan":
         from src.pan import PANConfig, load_default_pan_config, resolve_pan_model_name
@@ -253,5 +261,22 @@ def resolve_method(config: dict) -> str:
                 {**fedpfn_config.to_dict(), **user_params})
             config["tna"]["overrides"] = user_params
         config["tna"]["params"] = fedpfn_config.to_dict()
+
+    if name == "svd":
+        from src.svd import SVDConfig, load_default_svd_config
+
+        # 默认参数自动来自 config/config_svd.yaml; 允许在 svd: 段覆写单个参数
+        svd_config = load_default_svd_config()
+        overridable = ("rank_ratio", "oversample", "niter", "reference_level",
+                       "time_baseline_ms", "fallback_per_layer_ms",
+                       "fallback_ms_per_million_params", "noise_std",
+                       "noise_clip")
+        user_params = {k: v for k, v in config.get("svd", {}).items()
+                       if k in overridable}
+        if user_params:
+            svd_config = SVDConfig.from_dict(
+                {**svd_config.to_dict(), **user_params})
+            config["svd"]["overrides"] = user_params
+        config["svd"]["params"] = svd_config.to_dict()
 
     return name

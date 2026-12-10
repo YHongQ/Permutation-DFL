@@ -18,7 +18,7 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from time_estimator import (
-    estimate_compute_time, estimate_comm_time, get_model_size_bytes,
+    estimate_compute_time, estimate_comm_time, estimate_svd_time, get_model_size_bytes,
     link_prob_to_ge_params, get_compute_capacity, get_transport_bandwidth,
     COMPUTE_CAPACITY, TRANSPORT_CAPACITY_FACTOR, DEFAULT_BASE_BANDWIDTH,
     MODEL_FLOPS, DEVICE_FREQUENCY, HETEROGENEITY_RANGE,
@@ -184,3 +184,18 @@ def test_link_quality_detailed_mode_backward_compat():
     if success:
         # delay = 0.5 / Q, Q ∈ (0.99, 1.0) for good state
         assert delay > 0
+
+
+def test_estimate_svd_time_uses_device_frequency_and_heterogeneity():
+    """SVD 分解时间: 实测基准按 f_ref/f_i 与异构因子缩放, 不改通信估计."""
+    from src.svd import SVDConfig
+
+    cfg = dict(SVDConfig.from_yaml().to_dict(), noise_std=0.0)
+    base_s = cfg["time_baseline_ms"]["AlexCifarNet"] / 1000.0
+    t_ref = estimate_svd_time("AlexCifarNet", "High", 1.0, cfg)
+    t_low = estimate_svd_time("AlexCifarNet", "Low", 1.0, cfg)
+    t_slow = estimate_svd_time("AlexCifarNet", "High", 0.5, cfg)
+
+    assert abs(t_ref - base_s) < 1e-9
+    assert abs(t_low - base_s * DEVICE_FREQUENCY["High"] / DEVICE_FREQUENCY["Low"]) < 1e-9
+    assert abs(t_slow - base_s * 2.0) < 1e-9

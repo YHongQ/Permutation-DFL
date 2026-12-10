@@ -58,7 +58,7 @@ pkill -f run_experiment.py
 | `--i-seed` | int | `system.i_seed` | `--i-seed 777` |
 | `--non-iid-alpha` | float | `system.non_iid_alpha` | `--non-iid-alpha 0.3` |
 | `--record-train-finish-interval` | int | `system.record_train_finish_interval` | `--record-train-finish-interval 5` |
-| `--method-name` | none/pan/subset/dimat/tna | `method.name` | `--method-name pan` |
+| `--method-name` | none/pan/subset/dimat/tna/svd | `method.name` | `--method-name pan` |
 | `--algorithm` | str | `algorithm` | `--algorithm dspodfl` |
 | `--lr` | float | `client.lr` | `--lr 0.05` |
 | `--batch-size` | int | `client.batch_size` | `--batch-size 64` |
@@ -66,7 +66,7 @@ pkill -f run_experiment.py
 | `--num-round` | int | `system.num_round` | `--num-round 500` |
 
 - 连字符与下划线写法等价（`--num-client` = `--num_client`）；
-- `--method-name` 仅接受 `none`/`pan`/`subset`/`dimat`/`tna`，非法值直接报错退出；`tna` 为预留枚举（实现文档见仓库根目录），尚未实现，启用时启动报错并提示，不会静默按基线运行；
+- `--method-name` 仅接受 `none`/`pan`/`subset`/`dimat`/`tna`/`svd`，非法值直接报错退出；`tna`（TNA-PFN）与 `svd`（30% 截断低秩分解）均已实现；`svd` 超参见 `config/config_svd.yaml`，任务示例配置 `config/config_svd_svhn.yaml`、`config_svd_cifar100.yaml`、`config_svd_tinyimagenet.yaml`；分解时间按设备异构与高斯采样计入训练后仿真时间，通信时间模拟保持不变；
 - `--method-name pan` 时模型自动切换为带位置编码的变体（`AlexCifarNet`→`AlexCifarNetPAN`、`LeNet`→`LeNetPAN`、`ResNet8`→`ResNet8PAN`、`ResNet18/34/50/101/152`→对应 `*PAN`），目录名随之体现；无 PAN 变体的模型（CNN/MobileNetV2/VGG*）会明确报错；
 - `--method-name dimat` 时启用 DIMAT 去中心化迭代合并-训练（合并轮激活匹配对齐后加权平均，非合并轮跳过聚合），宿主算法仅 `dfedavg`/`dsgd`（其他算法启动报错）；超参默认取自 `config/config_dimat.yaml`（`warmup_rounds=20`、`merge_every=1`、`align_target=local`、`probe_size=256`），运行期生效值随结果输出 `config_dimat.yaml`；
 - PAN 超参默认取自 `config/config_pan.yaml`（`pe_op="mul"`、`pe_alpha=0.1`，与论文主实验对齐），位置编码不进 state_dict，通信量与基线一致；

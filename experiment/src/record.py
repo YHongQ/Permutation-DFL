@@ -8,7 +8,7 @@
   CarryLog/link_quality.xlsx         (首列 Time)
   CarryLog/communication_stats.xlsx  (首列 Time)
   CarryLog/round_time_detail.xlsx    (每轮每客户端训练/通信时间, 追加写入)
-    - Sheet "RoundTime": Time | ClientID | ClientName | Round | TrainTime | CommTime | TotalTime
+    - Sheet "RoundTime": Time | ClientID | ClientName | Round | TrainTime | SvdTime | SvdTrainRatio | CommTime | TotalTime | DspodflTransmissionTime
   CarryLog/client_timeline.xlsx      (每客户端时间线, 多 Sheet 追加写入)
     - Sheet "Client00000": Time | Event | Round | Duration | Detail
     - Sheet "Client00001": ...
@@ -76,7 +76,8 @@ class Recorder:
         # 每轮训练/通信时间详细表 (追加写入)
         self._init_workbook(self._round_time_path,
                             ["Time", "ClientID", "ClientName", "Round",
-                             "TrainTime", "CommTime", "TotalTime"])
+                             "TrainTime", "SvdTime", "SvdTrainRatio",
+                             "CommTime", "TotalTime", "DspodflTransmissionTime"])
         # 客户端时间线表 (多 Sheet, 每个 Sheet 对应一个客户端, 追加写入)
         self._init_timeline_workbook()
 
@@ -92,7 +93,8 @@ class Recorder:
                                      + [f"{name}_MBSent" for name in self.client_names]
                                      + ["TotalMBSent"]),
             self._round_time_path: ["Time", "ClientID", "ClientName", "Round",
-                                    "TrainTime", "CommTime", "TotalTime"],
+                                    "TrainTime", "SvdTime", "SvdTrainRatio",
+                                    "CommTime", "TotalTime", "DspodflTransmissionTime"],
         }
         self._path_init: Dict[str, Callable[[], None]] = {
             self._link_path: lambda: self._init_workbook(
@@ -196,7 +198,8 @@ class Recorder:
 
     def record_round_time(self, time: float, client_id: int, client_name: str,
                           round_num: int, train_time: float, comm_time: float,
-                          dspodfl_transmission_time: float = 0.0):
+                          dspodfl_transmission_time: float = 0.0,
+                          svd_time: float = 0.0):
         """记录某客户端某轮的训练+通信时间 (追加写入 round_time_detail.xlsx).
 
         Args:
@@ -207,10 +210,13 @@ class Recorder:
             train_time: 训练耗时 (秒)
             comm_time: 通信耗时 (秒, 所有邻居发送的总延迟)
             dspodfl_transmission_time: DSpodFL 归一化传输时间 (可选)
+            svd_time: SVD 分解估计耗时 (秒), 计入本轮 TotalTime
         """
-        total = train_time + comm_time
+        total = train_time + svd_time + comm_time
+        ratio = svd_time / train_time if train_time > 0 else 0.0
         row = [float(time), int(client_id), client_name, int(round_num),
-               float(train_time), float(comm_time), float(total),
+               float(train_time), float(svd_time), float(ratio),
+               float(comm_time), float(total),
                float(dspodfl_transmission_time)]
         self._append_row(self._round_time_path, row)
 
@@ -524,7 +530,7 @@ class Recorder:
                   f"  - Sheet 'Accuracy': Time | {n} 个 {self.client_names[0]}_Accuracy ... | AvgAccuracy",
                   "CarryLog/link_quality.xlsx         (Time | mean_Q | min_Q | max_Q | good_ratio | dropped_ratio)",
                   "CarryLog/communication_stats.xlsx  (Time | sent | dropped | delivered | delivery_rate)",
-                  "CarryLog/round_time_detail.xlsx    (Time | ClientID | ClientName | Round | TrainTime | CommTime | TotalTime)",
+                  "CarryLog/round_time_detail.xlsx    (Time | ClientID | ClientName | Round | TrainTime | SvdTime | SvdTrainRatio | CommTime | TotalTime | DspodflTransmissionTime)",
                   f"CarryLog/client_timeline.xlsx      ({n} 个 Sheet, 每客户端一个: Time | Event | Round | Duration | Detail)",
                   "CarryLog/results_summary.yaml",
                   "CarryLog/README.txt",

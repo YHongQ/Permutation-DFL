@@ -113,6 +113,9 @@ MODEL_FLOPS = {
     "LeNet": 2.3e8,
     # CNN (past_code, 32×32): 实测 fwd+bwd ≈ 9.1e8
     "CNN": 9.1e8,
+    # SVHNCNN (2026-12_prune 轻量 CNN, 32×32, 9.5 万参数): hook 实测 fwd+bwd ≈ 6.19e7
+    "SVHNCNN": 6.19392e7,
+    "SVHN_CNN": 6.19392e7,
     # ResNet8 (轻量 CIFAR 骨干, 32×32): 实测 fwd ≈ 7.5e7, fwd+bwd ≈ 2.25e8
     # (参数量仅 8.4 万, 通信量 ~0.3MB, 适合异步 DFL 轻量基线)
     "ResNet8": 2.25e8,
@@ -146,6 +149,8 @@ MODEL_FLOPS = {
 MODEL_FLOPS_BY_DIM = {
     # ResNet8 @ TinyImageNet (64×64): 实测 fwd ≈ 3.0e8, fwd+bwd ≈ 9.0e8
     ("ResNet8", 64): 9.0e8,
+    # VGG16_bn @ TinyImageNet (64×64): hook 实测 fwd+bwd ≈ 8.24e9
+    ("VGG16_bn", 64): 8.23885824e9,
 }
 
 # --- 默认基础带宽 (字节/秒) ---
@@ -226,6 +231,57 @@ def estimate_compute_time(
     if effective_capacity <= 0:
         return 0.0
     return (f_model * num_samples * num_epochs) / effective_capacity / 32
+
+
+def _svd_cfg_get(cfg, key: str, default):
+    """同时兼容 SVDConfig 对象与 dict 的配置读取。"""
+    if cfg is None:
+        return default
+    if isinstance(cfg, dict):
+        return cfg.get(key, default)
+    return getattr(cfg, key, default)
+
+
+def estimate_svd_time(
+    model_name: str,
+    compute_level: str,
+    heterogeneity_factor: float,
+    svd_cfg,
+    image_dim: int = None,
+    num_layers: int = None,
+    decomposed_params: int = None,
+) -> float:
+    """估算一次 30% 截断 SVD 分解耗时 (秒).
+
+    基准来自 RTX 4090 实测的逐层 lowrank_ms 之和; 按设备频率反比缩放,
+    并乘以客户端异构因子与 N(1, noise_std) 高斯采样 (裁剪到 noise_clip).
+    未实测的模型用 fallback 公式: n_layers × fallback_per_layer_ms
+    + decomposed_params(M) × fallback_ms_per_million_params.
+
+    注意: 与训练时间的 F/(f/32) 仿真口径不同, 通信时间模拟不受本函数影响.
+    """
+    baselines = _svd_cfg_get(svd_cfg, "time_baseline_ms", {}) or {}
+    base_ms = baselines.get(model_name)
+    if base_ms is None:
+        n_layers = int(num_layers if num_layers is not None else 5)
+        params_m = float(decomposed_params or 0) / 1e6
+        base_ms = (n_layers * float(_svd_cfg_get(svd_cfg, "fallback_per_layer_ms", 1.0))
+                   + params_m * float(_svd_cfg_get(
+                       svd_cfg, "fallback_ms_per_million_params", 10.0)))
+    else:
+        base_ms = float(base_ms)
+
+    reference = str(_svd_cfg_get(svd_cfg, "reference_level", "High"))
+    f_ref = DEVICE_FREQUENCY.get(reference, DEVICE_FREQUENCY["High"])
+    f_i = DEVICE_FREQUENCY.get(compute_level, DEVICE_FREQUENCY["Medium"]) * float(heterogeneity_factor)
+    if f_i <= 0:
+        return 0.0
+
+    noise_std = float(_svd_cfg_get(svd_cfg, "noise_std", 0.1))
+    clip = tuple(_svd_cfg_get(svd_cfg, "noise_clip", (0.5, 2.0)) or (0.5, 2.0))
+    scale = float(np.random.normal(1.0, noise_std)) if noise_std > 0 else 1.0
+    scale = float(np.clip(scale, clip[0], clip[1]))
+    return base_ms / 1000.0 * (f_ref / f_i) * scale
 
 
 def estimate_comm_time(

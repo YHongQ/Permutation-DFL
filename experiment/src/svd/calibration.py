@@ -52,8 +52,17 @@ DEFAULT_BENCHMARK = {
     "gpu_idle_util_percent": 10.0,
     "gpu_idle_memory_mib": 512.0,
     "gpu_idle_timeout_s": 30.0,
+    # 忙时策略：abort=无法确认独占则中止；warn_and_continue=告警后继续。
+    "gpu_busy_policy": "abort",
+    # 配置卡忙时自动改用其他已确认空闲的 GPU；全程只读 nvidia-smi，不终止进程。
+    "allow_idle_gpu_selection": True,
+    # 如需限定为与配置卡同型号，改为 true。
+    "gpu_require_same_model": False,
+    # 旧配置别名：未显式设置 gpu_busy_policy 时，true 等价于 abort。
     "strict_gpu_idle": True,
 }
+
+VALID_GPU_BUSY_POLICIES = ("abort", "warn_and_continue")
 
 
 def _stats(values_ms, warmup, discard_first, attempt, max_cv):
@@ -178,16 +187,17 @@ def _gpu_snapshot(device: torch.device) -> dict:
     if device.type != "cuda":
         return {"available": False, "reason": "CPU device"}
     idx = device.index if device.index is not None else 0
-    query = ("utilization.gpu,memory.used,memory.total,clocks.sm,"
+    query = ("name,utilization.gpu,memory.used,memory.total,clocks.sm,"
              "clocks.max.sm,temperature.gpu,power.draw")
     result = _nvidia_smi([f"--id={idx}", f"--query-gpu={query}",
                           "--format=csv,noheader,nounits"])
     snap = {"available": result["ok"], "index": idx, "error": result.get("error")}
     if result["ok"] and result["stdout"]:
         parts = [p.strip() for p in result["stdout"].splitlines()[0].split(",")]
+        snap["name"] = parts[0]
         keys = ["utilization.gpu", "memory.used", "memory.total",
                 "clocks.sm", "clocks.max.sm", "temperature.gpu", "power.draw"]
-        snap.update({k: _to_float(v) for k, v in zip(keys, parts)})
+        snap.update({k: _to_float(v) for k, v in zip(keys, parts[1:])})
 
     apps_result = _nvidia_smi([f"--id={idx}",
                                "--query-compute-apps=pid,used_memory",
@@ -219,34 +229,130 @@ def _gpu_busy(snap: dict, bench: dict):
     return busy, metrics
 
 
-def _wait_gpu_idle(device: torch.device, bench: dict) -> dict:
-    """标定前等待目标 GPU 空闲，记录干扰进程；strict 模式下忙则中止。"""
-    snap = _gpu_snapshot(device)
-    if device.type != "cuda" or not snap.get("available"):
-        snap["busy"] = False
-        snap["waited_seconds"] = 0.0
-        return snap
+def _gpu_busy_policy(bench: dict) -> str:
+    """返回忙时策略；显式 gpu_busy_policy 优先，兼容旧 strict_gpu_idle。"""
+    raw = bench.get("gpu_busy_policy")
+    if raw is None:
+        return "abort" if bool(bench.get("strict_gpu_idle", True)) else "warn_and_continue"
+    policy = str(raw).strip().lower()
+    if policy not in VALID_GPU_BUSY_POLICIES:
+        raise ValueError(
+            f"gpu_busy_policy 必须是 {VALID_GPU_BUSY_POLICIES} 之一, 实际: {raw}")
+    return policy
 
-    strict = bool(bench.get("strict_gpu_idle", True))
-    timeout = float(bench.get("gpu_idle_timeout_s", 30.0))
-    deadline = time.monotonic() + timeout
-    waited = 0.0
+
+def _annotate_snapshot(snap: dict, bench: dict) -> dict:
     busy, metrics = _gpu_busy(snap, bench)
-    while strict and busy and time.monotonic() < deadline:
-        time.sleep(2.0)
-        waited = min(timeout, time.monotonic() - (deadline - timeout))
-        snap = _gpu_snapshot(device)
-        busy, metrics = _gpu_busy(snap, bench)
-
     snap["busy"] = busy
     snap["busy_metrics"] = metrics
-    snap["waited_seconds"] = round(waited, 2)
-    if busy and strict:
-        raise RuntimeError(
-            f"目标 GPU {device} 仍有负载，拒绝在不稳定环境下标定: {metrics}; "
-            f"占用进程={snap.get('compute_apps')}"
-        )
+    snap["idle_verified"] = bool(snap.get("available")) and not busy
     return snap
+
+
+def _cuda_candidates(requested: torch.device, bench: dict):
+    """配置卡优先，其次按索引遍历其余可见 GPU；不做任何进程操作。"""
+    if requested.type != "cuda":
+        return [requested]
+    count = int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
+    idx = requested.index if requested.index is not None else 0
+    indices = [idx] + [i for i in range(count) if i != idx]
+    return [torch.device("cuda", i) for i in indices if i < count]
+
+
+def _select_calibration_device(requested: torch.device, bench: dict):
+    """为标定选择已确认空闲的 GPU，返回 (device, selection_info)。
+
+    - 只读 nvidia-smi，不终止任何进程；
+    - 配置卡空闲时优先用配置卡，忙时按 allow_idle_gpu_selection 选空闲卡；
+    - nvidia-smi 不可用或全部忙时按 gpu_busy_policy 中止/告警；
+    - 等待阶段同样会在任一 GPU 变为空闲时立即返回。
+    """
+    policy = _gpu_busy_policy(bench)
+    allow_alt = bool(bench.get("allow_idle_gpu_selection", True))
+    require_same = bool(bench.get("gpu_require_same_model", False))
+    info = {
+        "policy": policy,
+        "requested_device": str(requested),
+        "allow_idle_gpu_selection": allow_alt,
+        "require_same_model": require_same,
+        "waited_seconds": 0.0,
+        "snapshots": {},
+        "note": None,
+    }
+    if requested.type != "cuda":
+        info.update({"selected_device": str(requested), "selection": "cpu",
+                     "idle_verified": True})
+        return requested, info
+
+    candidates = _cuda_candidates(requested, bench)
+    if not candidates:
+        info.update({"selected_device": str(requested),
+                     "selection": "cuda_unavailable", "idle_verified": False,
+                     "note": "无可用 CUDA 设备，标定将回退 CPU。"})
+        return requested, info
+    requested_dev = candidates[0]
+
+    def _scan():
+        snaps = {}
+        for dev in candidates:
+            snaps[str(dev)] = _annotate_snapshot(_gpu_snapshot(dev), bench)
+        requested_snap = snaps[str(requested_dev)]
+        chosen, reason, note = None, None, None
+        if not requested_snap.get("available"):
+            note = "nvidia-smi 不可用，无法确认标定设备是否独占。"
+            if policy == "abort":
+                raise RuntimeError(
+                    f"{note} 配置请求 {requested_dev}；不终止其他进程。"
+                    f"如需继续请设置 gpu_busy_policy=warn_and_continue")
+        elif requested_snap.get("idle_verified"):
+            chosen, reason = requested_dev, "requested_idle"
+        elif allow_alt:
+            base_name = requested_snap.get("name") if require_same else None
+            for dev in candidates[1:]:
+                candidate = snaps[str(dev)]
+                if (candidate.get("idle_verified")
+                        and (not require_same or candidate.get("name") == base_name)):
+                    chosen, reason = dev, "requested_busy_idle_alternative"
+                    note = (f"配置设备 {requested_dev} 忙，已自动改用空闲 {dev} 做标定；"
+                            f"实验训练仍使用 {requested_dev}。全程未终止其他进程。")
+                    break
+        return snaps, chosen, reason, note
+
+    started = time.monotonic()
+    snaps, chosen, reason, note = _scan()
+    timeout = max(0.0, float(bench.get("gpu_idle_timeout_s", 30.0)))
+    while (chosen is None and note is None and timeout > 0
+           and (time.monotonic() - started) < timeout):
+        time.sleep(min(2.0, max(0.1, timeout - (time.monotonic() - started))))
+        snaps, chosen, reason, note = _scan()
+
+    info["waited_seconds"] = round(time.monotonic() - started, 2)
+    info["snapshots"] = snaps
+    if chosen is not None:
+        info.update({"selected_device": str(chosen), "selection": reason,
+                     "idle_verified": True, "note": note})
+        return chosen, info
+
+    if note is None:
+        requested_snap = snaps[str(requested_dev)]
+        detail = {
+            "requested_busy": requested_snap.get("busy"),
+            "busy_metrics": requested_snap.get("busy_metrics"),
+            "compute_apps": requested_snap.get("compute_apps"),
+            "idle_verified": requested_snap.get("idle_verified"),
+        }
+        if policy == "abort":
+            raise RuntimeError(
+                f"未找到可用于独占标定的空闲 GPU（配置请求 {requested_dev}）；"
+                f"不终止其他进程。状态={detail}")
+        note = (f"未找到空闲 GPU，按 gpu_busy_policy=warn_and_continue 在 "
+                f"{requested_dev} 标定；A/B 可能受其他进程影响。状态={detail}")
+        info["busy_detail"] = detail
+
+    info.update({"selected_device": str(requested_dev),
+                 "selection": "requested_busy_warn", "idle_verified": False,
+                 "note": note})
+    return requested_dev, info
 
 
 def _flops_for(model_name: str, image_dim: int) -> float:
@@ -268,7 +374,8 @@ def _write_report(out_dir: str, payload: dict):
         f"- 数据集：`{payload['dataset']}`（只加载该数据集）",
         f"- 模型：`{payload['model']}`（只实例化该模型）",
         f"- 标定 batch：`{payload['calibration_batch']}`",
-        f"- 标定设备：`{payload['device']}`",
+        f"- 配置请求设备：`{payload.get('requested_device', payload['device'])}`",
+        f"- 实际标定设备：`{payload['device']}`",
         f"- 数据目录：`{payload['data_dir']}`",
         f"- 实测时间：`{payload['timestamp']}`",
         "",
@@ -292,6 +399,7 @@ def _write_report(out_dir: str, payload: dict):
         "",
     ]
     gpu = payload.get("gpu_interference", {}) or {}
+    selection = payload.get("gpu_selection", {}) or {}
     before = gpu.get("before", {}) or {}
     after = gpu.get("after", {}) or {}
 
@@ -299,18 +407,38 @@ def _write_report(out_dir: str, payload: dict):
         val = snap.get(key, default)
         return default if val is None else str(val)
 
+    is_cpu = env.get("device_type") != "cuda"
+    verified_before = "N/A" if is_cpu else _gpu_cell(
+        before, "idle_verified", selection.get("idle_verified", "N/A"))
+    verified_after = "N/A" if is_cpu else _gpu_cell(after, "idle_verified", "N/A")
+
     lines += [
         "| 项 | 标定前 | 标定后 |",
         "|---|---|---|",
+        f"| 配置请求设备 | {payload.get('requested_device', selection.get('requested_device', 'N/A'))} | - |",
+        f"| 实际标定设备 | {selection.get('selected_device', payload['device'])} | - |",
+        f"| GPU 选择方式 | {selection.get('selection', 'N/A')} | - |",
+        f"| 忙时策略 | {selection.get('policy', 'N/A')} | - |",
+        f"| 自动选择空闲卡 | {selection.get('allow_idle_gpu_selection', 'N/A')} | - |",
+        f"| 要求同型号 GPU | {selection.get('require_same_model', 'N/A')} | - |",
         f"| nvidia-smi 可用 | {_gpu_cell(before, 'available')} | {_gpu_cell(after, 'available')} |",
+        f"| GPU 名称 | {_gpu_cell(before, 'name')} | {_gpu_cell(after, 'name')} |",
         f"| GPU 利用率 (%) | {_gpu_cell(before, 'utilization.gpu')} | {_gpu_cell(after, 'utilization.gpu')} |",
         f"| 已用显存 (MiB) | {_gpu_cell(before, 'memory.used')} | {_gpu_cell(after, 'memory.used')} |",
         f"| SM 时钟 (MHz) | {_gpu_cell(before, 'clocks.sm')} | {_gpu_cell(after, 'clocks.sm')} |",
         f"| 其他计算进程数 | {len(before.get('compute_apps', []))} | {len(after.get('compute_apps', []))} |",
-        f"| 等待空闲耗时 (s) | {_gpu_cell(before, 'waited_seconds', 0.0)} | - |",
+        f"| 等待空闲耗时 (s) | {_gpu_cell(before, 'waited_seconds', selection.get('waited_seconds', 0.0))} | - |",
+        "| 已确认独占 | "
+        f"{verified_before} | {verified_after} |",
         "",
-        "标定前会等待目标 GPU 进入空闲状态；若存在其他计算进程或利用率/显存超阈值，"
-        "配置 `benchmark.strict_gpu_idle=true` 时将中止标定并记录占用进程。",
+    ]
+    if selection.get("note"):
+        lines += [f"> 注意：{selection['note']}", ""]
+    lines += [
+        "标定只读取 `nvidia-smi` 状态，不会终止任何进程。优先使用配置设备；"
+        "配置设备忙时按 `benchmark.allow_idle_gpu_selection` 选择其他已确认空闲的 GPU，"
+        "实验训练仍使用配置设备。若无法确认独占，默认 `benchmark.gpu_busy_policy=abort` "
+        "中止标定；设为 `warn_and_continue` 时仅告警继续，此时 A/B 可能受影响。",
         "",
         "## 3. 实际测量情况",
         "",
@@ -408,6 +536,7 @@ def calibrate_svd(config: dict, result_dir: str,
 
     if device is None:
         device = torch.device(system.get("device", "cpu"))
+    requested_device = device
     fallback_note = None
     if device.type == "cuda":
         cuda_ok = torch.cuda.is_available()
@@ -416,14 +545,17 @@ def calibrate_svd(config: dict, result_dir: str,
         if not cuda_ok:
             fallback_note = "配置请求 CUDA，但当前进程不可用；标定回退到 CPU。"
             device = torch.device("cpu")
-        else:
-            # 确保后续 .to(device) 与 Event 计时都在同一张卡上。
-            torch.cuda.set_device(device)
 
     bench = dict(DEFAULT_BENCHMARK)
     bench.update(svd_cfg.get("benchmark") or {})
-    # 标定前先等目标 GPU 空闲；strict 模式下若仍忙会直接中止，避免污染 A/B。
-    gpu_before = _wait_gpu_idle(device, bench)
+    # 优先在已确认空闲的 GPU 上标定；只读 nvidia-smi，不终止任何进程。
+    device, gpu_selection = _select_calibration_device(device, bench)
+    if gpu_selection.get("note"):
+        fallback_note = (fallback_note + " " if fallback_note else "") + gpu_selection["note"]
+    if device.type == "cuda":
+        # 确保后续 .to(device) 与 Event 计时都在选中的卡上。
+        torch.cuda.set_device(device)
+    gpu_before = gpu_selection.get("snapshots", {}).get(str(device)) or _gpu_snapshot(device)
 
     num_class, image_dim, image_channel = assign_dataset(dataset)
     torch.manual_seed(seed)
@@ -483,14 +615,22 @@ def calibrate_svd(config: dict, result_dir: str,
         retries=int(bench["retries"]),
     )
 
-    gpu_after = _gpu_snapshot(device)
-    after_busy, after_metrics = _gpu_busy(gpu_after, bench)
-    gpu_after["busy"] = after_busy
-    gpu_after["busy_metrics"] = after_metrics
-    if after_busy:
-        note = ("测量期间目标 GPU 出现其他负载，A/B 可能受影响；"
-                f"状态={after_metrics}，进程={gpu_after.get('compute_apps')}")
-        fallback_note = (fallback_note + " " if fallback_note else "") + note
+    gpu_after = _annotate_snapshot(_gpu_snapshot(device), bench)
+    if device.type == "cuda":
+        detail = {
+            "busy": gpu_after.get("busy"),
+            "busy_metrics": gpu_after.get("busy_metrics"),
+            "compute_apps": gpu_after.get("compute_apps"),
+            "idle_verified": gpu_after.get("idle_verified"),
+        }
+        if _gpu_busy_policy(bench) == "abort" and not gpu_after.get("idle_verified"):
+            raise RuntimeError(
+                f"标定结束后无法确认 {device} 独占，拒绝使用可能受污染的 A/B；"
+                f"不终止其他进程。状态={detail}")
+        if not gpu_after.get("idle_verified"):
+            note = ("测量期间标定 GPU 出现其他负载或 nvidia-smi 不可用，A/B 可能受影响；"
+                    f"状态={detail}")
+            fallback_note = (fallback_note + " " if fallback_note else "") + note
 
     a_ms = float(t_train["median_ms"])
     b_ms = float(t_svd["median_ms"])
@@ -517,9 +657,11 @@ def calibrate_svd(config: dict, result_dir: str,
         "model": model_name,
         "data_dir": data_dir,
         "calibration_batch": CALIBRATION_BATCH,
+        "requested_device": str(requested_device),
         "device": str(device),
         "environment": _environment(device),
         "benchmark_protocol": bench,
+        "gpu_selection": gpu_selection,
         "gpu_interference": {"before": gpu_before, "after": gpu_after},
         "fallback_note": fallback_note,
         "svd_params": lowrank_cfg,
@@ -543,7 +685,9 @@ def calibrate_svd(config: dict, result_dir: str,
         "svd_lowrank_median_ms": b_ms,
         "svd_to_train_batch128_ratio": ratio,
         "calibration_batch": CALIBRATION_BATCH,
+        "requested_device": str(requested_device),
         "device": str(device),
+        "selection": gpu_selection.get("selection"),
         "artifact_dir": "SVD_Calibration",
         "fallback_note": fallback_note,
     }

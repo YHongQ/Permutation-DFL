@@ -49,7 +49,12 @@ def test_svd_config_defaults_and_validation():
     assert cfg.benchmark["repeat_train"] == 50
     assert cfg.benchmark["discard_first_train"] == 5
     assert cfg.benchmark["strict_gpu_idle"] is True
+    assert cfg.benchmark["gpu_busy_policy"] == "abort"
+    assert cfg.benchmark["allow_idle_gpu_selection"] is True
+    assert cfg.benchmark["gpu_require_same_model"] is False
 
+    with pytest.raises(ValueError):
+        SVDConfig.from_dict({"benchmark": {"gpu_busy_policy": "ignore"}})
     with pytest.raises(ValueError):
         SVDConfig.from_dict({"rank_ratio": 0})
     with pytest.raises(ValueError):
@@ -75,6 +80,103 @@ def test_time_callable_skips_startup_samples():
     assert stats["discard_first"] == 3
     assert len(stats["samples_ms"]) == 4
     assert stats["stable"] is True
+
+
+def _fake_gpu_snapshot(index, util, mem, apps=None, name="NVIDIA RTX 4090"):
+    return {
+        "available": True,
+        "index": index,
+        "name": name,
+        "utilization.gpu": util,
+        "memory.used": mem,
+        "memory.total": 24564,
+        "compute_apps": apps or [],
+    }
+
+
+def test_select_calibration_device_prefers_idle_alternative(monkeypatch):
+    """配置卡忙时改用已确认空闲的卡，不终止占用进程。"""
+    from src.svd import calibration as cal
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    snaps = {
+        "cuda:0": _fake_gpu_snapshot(0, 0.0, 100.0),
+        "cuda:1": _fake_gpu_snapshot(
+            1, 72.0, 39000.0,
+            [{"pid": 123, "used_memory_mib": 38800}]),
+    }
+    monkeypatch.setattr(cal, "_gpu_snapshot", lambda dev: dict(snaps[str(dev)]))
+    bench = dict(cal.DEFAULT_BENCHMARK)
+    bench.update({"gpu_idle_timeout_s": 0, "gpu_busy_policy": "abort"})
+
+    dev, info = cal._select_calibration_device(torch.device("cuda:1"), bench)
+    assert dev == torch.device("cuda:0")
+    assert info["selection"] == "requested_busy_idle_alternative"
+    assert info["selected_device"] == "cuda:0"
+    assert info["requested_device"] == "cuda:1"
+    assert info["snapshots"]["cuda:1"]["busy"] is True
+    assert "未终止其他进程" in info["note"]
+
+
+def test_select_calibration_device_aborts_when_all_busy(monkeypatch):
+    from src.svd import calibration as cal
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    snaps = {
+        "cuda:0": _fake_gpu_snapshot(0, 60.0, 20000.0,
+                                    [{"pid": 1, "used_memory_mib": 19000}]),
+        "cuda:1": _fake_gpu_snapshot(1, 72.0, 39000.0,
+                                    [{"pid": 2, "used_memory_mib": 38000}]),
+    }
+    monkeypatch.setattr(cal, "_gpu_snapshot", lambda dev: dict(snaps[str(dev)]))
+    bench = dict(cal.DEFAULT_BENCHMARK)
+    bench.update({"gpu_idle_timeout_s": 0, "gpu_busy_policy": "abort"})
+
+    with pytest.raises(RuntimeError, match="空闲 GPU"):
+        cal._select_calibration_device(torch.device("cuda:1"), bench)
+
+
+def test_select_calibration_device_warn_policy_keeps_requested(monkeypatch):
+    from src.svd import calibration as cal
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    snaps = {
+        "cuda:0": _fake_gpu_snapshot(0, 60.0, 20000.0,
+                                    [{"pid": 1, "used_memory_mib": 19000}]),
+        "cuda:1": _fake_gpu_snapshot(1, 72.0, 39000.0,
+                                    [{"pid": 2, "used_memory_mib": 38000}]),
+    }
+    monkeypatch.setattr(cal, "_gpu_snapshot", lambda dev: dict(snaps[str(dev)]))
+    bench = dict(cal.DEFAULT_BENCHMARK)
+    bench.update({"gpu_idle_timeout_s": 0, "gpu_busy_policy": "warn_and_continue"})
+
+    dev, info = cal._select_calibration_device(torch.device("cuda:1"), bench)
+    assert dev == torch.device("cuda:1")
+    assert info["selection"] == "requested_busy_warn"
+    assert "可能受其他进程影响" in info["note"]
+
+
+def test_select_calibration_device_respects_same_model(monkeypatch):
+    from src.svd import calibration as cal
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    snaps = {
+        "cuda:0": _fake_gpu_snapshot(0, 0.0, 100.0, name="NVIDIA A100"),
+        "cuda:1": _fake_gpu_snapshot(
+            1, 72.0, 39000.0, [{"pid": 2, "used_memory_mib": 38000}],
+            name="NVIDIA RTX 4090"),
+    }
+    monkeypatch.setattr(cal, "_gpu_snapshot", lambda dev: dict(snaps[str(dev)]))
+    bench = dict(cal.DEFAULT_BENCHMARK)
+    bench.update({"gpu_idle_timeout_s": 0, "gpu_busy_policy": "abort",
+                  "gpu_require_same_model": True})
+
+    with pytest.raises(RuntimeError, match="空闲 GPU"):
+        cal._select_calibration_device(torch.device("cuda:1"), bench)
 
 
 def test_resolve_method_svd_branch():
@@ -217,6 +319,8 @@ def test_calibrate_svd_measures_and_writes_artifacts(monkeypatch):
         assert payload["actual_measurement"]["svd_to_train_batch128_ratio"] == \
             pytest.approx(result["svd_to_train_batch128_ratio"])
         assert payload["environment"]["device"] == "cpu"
+        assert payload["requested_device"] == "cpu"
+        assert payload["gpu_selection"]["selection"] == "cpu"
         assert payload["benchmark_protocol"]["repeat_train"] == 5
         assert payload["gpu_interference"]["before"]["available"] is False
         assert len(payload["actual_measurement"]["train_batch128"]["samples_ms"]) == 5

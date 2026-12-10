@@ -67,6 +67,10 @@ class SVDConfig:
             raise ValueError(f"noise_clip 必须为 [min,max] 且 0<min<=max, 实际: {clip}")
         baselines = {str(k): float(v) for k, v in (data.get("time_baseline_ms", {}) or {}).items()}
         benchmark = dict(data.get("benchmark", {}) or {})
+        policy = benchmark.get("gpu_busy_policy")
+        if policy is not None and str(policy).strip().lower() not in ("abort", "warn_and_continue"):
+            raise ValueError(
+                f"benchmark.gpu_busy_policy 必须是 abort/warn_and_continue, 实际: {policy}")
         return cls(
             rank_ratio=rank_ratio,
             oversample=oversample,

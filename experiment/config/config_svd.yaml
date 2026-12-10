@@ -34,10 +34,19 @@ benchmark:
   repeat_svd: 20
   max_cv: 0.25
   retries: 2
-  # 标定前等待目标 GPU 空闲；超时后 strict_gpu_idle=true 则中止，false 则仅告警。
+  # GPU 独占策略（只读 nvidia-smi，绝不终止其他进程）：
+  #   abort            = 无法确认空闲 GPU 时中止标定（默认，保证 A/B 不被污染）
+  #   warn_and_continue = 无法确认独占时仅告警并继续，A/B 可能受其他进程影响
+  gpu_busy_policy: abort
+  # 配置设备忙时优先选择其他已确认空闲的 GPU；实验训练仍使用配置设备。
+  allow_idle_gpu_selection: true
+  # 若只接受与配置设备同型号的空闲卡，改为 true（默认不限型号）。
+  gpu_require_same_model: false
+  # 空闲判定阈值与最长等待时间；等待期间任一 GPU 空闲即立即返回。
   gpu_idle_util_percent: 10
   gpu_idle_memory_mib: 512
   gpu_idle_timeout_s: 30
+  # 旧配置别名：未显式设置 gpu_busy_policy 时，true 等价于 abort。
   strict_gpu_idle: true
 
 log:

@@ -243,7 +243,7 @@ def _svd_cfg_get(cfg, key: str, default):
 
 
 def _svd_ratio_from_cfg(svd_cfg):
-    """读取任务前标定得到的 B/A 比值（SVD / batch128 训练步）。"""
+    """读取配置注入的固定实测 B/A 比值（SVD / batch128 训练步）。"""
     calib = _svd_cfg_get(svd_cfg, "calibration", None) or {}
     if isinstance(calib, dict):
         raw = calib.get("svd_to_train_batch128_ratio")
@@ -268,14 +268,14 @@ def estimate_svd_time(
 ) -> float:
     """估算一次 30% 截断 SVD 分解耗时 (秒).
 
-    首选口径（任务前实测标定已注入 svd_cfg.calibration）:
+    首选口径（2026-12-09-SVD 固定实测倍率已注入 svd_cfg.calibration）:
         T_batch_i = C_i / steps_i
         T_svd_i   = T_batch_i * (B/A) * noise
     其中 C_i 是客户端本轮模拟本地训练总时间, steps_i=ceil(D_i*R_i/128),
-    B/A 是同机实测的“一次 SVD / 一次 batch128 训练步”比值。
+    B/A 来自 2026-12-09-SVD 的“一次 SVD / 一次 batch128 训练步”实测倍率。
     设备异构通过 C_i 本身生效：弱设备 C_i 更大, T_svd_i 也更长。
 
-    兼容回退（无标定结果时）:
+    兼容回退（无倍率时）:
         使用 time_baseline_ms 绝对实测毫秒数, 按 f_ref/f_i 与异构因子缩放。
 
     注意: 通信时间模拟不受本函数影响。

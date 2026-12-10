@@ -25,7 +25,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.config_loader import load_config, resolve_method
 from src.models import AlexCifarNet, SVHNCNN, init_model
 from src.svd import (SVDConfig, average_factors, decompose_state_dict,
-                     factors_byte_size, factors_to_state_dict)
+                     factors_byte_size, factors_to_state_dict,
+                     resolve_time_ratio)
 from src.svd.calibration import time_callable
 from src.time_estimator import (DEVICE_FREQUENCY, estimate_comm_time,
                                 estimate_svd_time)
@@ -52,7 +53,14 @@ def test_svd_config_defaults_and_validation():
     assert cfg.benchmark["gpu_busy_policy"] == "abort"
     assert cfg.benchmark["allow_idle_gpu_selection"] is True
     assert cfg.benchmark["gpu_require_same_model"] is False
+    assert cfg.time_ratio["default"] == pytest.approx(10.940607701304)
+    assert cfg.time_ratio["by_task"]["CIFAR10+AlexCifarNet"] == pytest.approx(10.940607701304)
+    assert cfg.time_ratio["by_task"]["TinyImageNet+ResNet8"] == pytest.approx(2.338115389224)
 
+    with pytest.raises(ValueError):
+        SVDConfig.from_dict({"time_ratio": {"default": 0}})
+    with pytest.raises(ValueError):
+        SVDConfig.from_dict({"time_ratio": {"by_task": {"X+Y": -1.0}}})
     with pytest.raises(ValueError):
         SVDConfig.from_dict({"benchmark": {"gpu_busy_policy": "ignore"}})
     with pytest.raises(ValueError):
@@ -63,6 +71,27 @@ def test_svd_config_defaults_and_validation():
         SVDConfig.from_dict({"noise_std": -0.1})
     with pytest.raises(ValueError):
         SVDConfig.from_dict({"noise_clip": [2.0, 0.5]})
+
+
+def test_resolve_time_ratio_uses_2026_12_09_measurement():
+    cfg = SVDConfig.from_yaml().to_dict()
+    time_ratio = cfg["time_ratio"]
+
+    cifar = resolve_time_ratio(time_ratio, "CIFAR10", "AlexCifarNet")
+    assert cifar["svd_to_train_batch128_ratio"] == pytest.approx(10.940607701304)
+    assert cifar["source"] == "2026-12-09-SVD"
+    assert cifar["match"] == "task"
+    assert cifar["task"] == "CIFAR10+AlexCifarNet"
+
+    svhn = resolve_time_ratio(time_ratio, "SVHN", "AlexCifarNet")
+    assert svhn["svd_to_train_batch128_ratio"] == pytest.approx(6.955958866509)
+
+    fallback = resolve_time_ratio(time_ratio, "Unknown", "NewModel")
+    assert fallback["svd_to_train_batch128_ratio"] == pytest.approx(10.940607701304)
+    assert fallback["match"] == "default"
+
+    numeric_override = resolve_time_ratio(7.5, "Unknown", "NewModel")
+    assert numeric_override["svd_to_train_batch128_ratio"] == pytest.approx(7.5)
 
 
 def test_time_callable_skips_startup_samples():
@@ -182,10 +211,16 @@ def test_select_calibration_device_respects_same_model(monkeypatch):
 def test_resolve_method_svd_branch():
     cfg = load_config(os.path.join(CONFIG_DIR, "config_default.yaml"))
     cfg["method"]["name"] = "svd"
+    cfg["system"]["dataset"] = "CIFAR10"
+    cfg["system"]["model"] = "AlexCifarNet"
     assert resolve_method(cfg) == "svd"
     assert cfg["svd"]["enabled"] is True
     assert cfg["svd"]["params"]["rank_ratio"] == pytest.approx(0.3)
-    # 幂等，且重复解析不能丢失任务前标定结果
+    calibration = cfg["svd"]["params"]["calibration"]
+    assert calibration["svd_to_train_batch128_ratio"] == pytest.approx(10.940607701304)
+    assert calibration["source"] == "2026-12-09-SVD"
+    assert calibration["match"] == "task"
+    # 幂等，且重复解析不能丢失显式 calibration 结果
     cfg["svd"]["params"]["calibration"] = {"svd_to_train_batch128_ratio": 3.0}
     assert resolve_method(cfg) == "svd"
     assert cfg["svd"]["params"]["calibration"]["svd_to_train_batch128_ratio"] == pytest.approx(3.0)

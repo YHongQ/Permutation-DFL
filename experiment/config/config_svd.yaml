@@ -6,12 +6,12 @@ rank_ratio: 0.3
 oversample: 10
 niter: 2
 
-# 分解时间仿真（任务开始前实测标定）:
+# 分解时间仿真（固定实测倍率，来自 2026-12-09-SVD 实测报告）:
 #   A = batch128 一次本地训练步实测时间, B = 一次完整模型 30% 截断 SVD 实测时间
 #   T_svd = (C / steps) * (B/A) * clip(N(1, noise_std), noise_clip)
 #   C=客户端模拟本地训练总时间, steps=ceil(D*R/128)
-# 标定结果写入 <result_dir>/SVD_Calibration/, 并注入 svd.params.calibration。
-# 下列 time_baseline_ms 仅作为无标定结果时的兼容回退（绝对时间 + 频率缩放）。
+# 程序启动时不再实测；下方 time_ratio 的倍率会注入 svd.params.calibration。
+# 下列 time_baseline_ms 仅作为无倍率时的兼容回退（绝对时间 + 频率缩放）。
 reference_level: "High"
 time_baseline_ms:
   AlexCifarNet: 19.4377
@@ -22,7 +22,24 @@ fallback_ms_per_million_params: 10.0
 noise_std: 0.1
 noise_clip: [0.5, 2.0]
 
-# 任务前标定协议：跳过启动/冷启动开销，多次采样并做稳定性复测。
+# 固定实测倍率 B/A：一次完整模型 30% 截断 SVD / 一次 batch128 训练步。
+# 来源：2026-12-09-SVD/outputs/results.json（RTX 4090 cuda:1；torch.cuda.Event，
+# warmup=10、repeat=50；逐层 median 求和）。由 resolve_method 按当前
+# dataset+model 注入 svd.params.calibration；未列出的组合使用 default。
+# 后续重新实测时只需改这里（或运行时 svd.time_ratio 覆写），无需改公式。
+time_ratio:
+  default: 10.940607701304
+  by_task:
+    "CIFAR10+AlexCifarNet": 10.940607701304
+    "SVHN+AlexCifarNet": 6.955958866509
+    "CIFAR100+AlexCifarNet": 7.076384916921
+    "TinyImageNet+ResNet8": 2.338115389224
+    "EMNIST+LeNet": 9.604109578678
+    "FashionMNIST+LeNet": 3.722421954001
+    "QMNIST+LeNet": 10.559561334877
+
+# 手动重测协议（run_experiment 启动时不再执行）：跳过启动/冷启动开销，
+# 多次采样并做稳定性复测。供后续有设备时手动重新标定 time_ratio 使用。
 # A 用 warmup_train/discard_first_train/repeat_train；B 用 warmup_svd/discard_first_svd/repeat_svd。
 # max_cv 超过时自动追加 warmup 并重测，最多 retries 次。
 benchmark:

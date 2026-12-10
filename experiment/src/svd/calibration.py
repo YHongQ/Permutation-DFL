@@ -1,9 +1,9 @@
-"""SVD 方法任务前实测标定。
+"""SVD 实测标定工具（手动重测用，run_experiment 启动时不再调用）。
 
-每次 svd 任务开始前，对“当前配置对应的模型 + 数据集”实测：
+如需重测固定倍率，可对“当前配置对应的模型 + 数据集”实测：
   A = batch=128 一次本地训练步时间（fp32 SGD + CrossEntropyLoss）
   B = 一次完整模型 30% 截断 SVD 分解时间（torch.svd_lowrank）
-并计算 ratio = B / A。
+并计算 ratio = B / A，再更新 config/config_svd.yaml 的 time_ratio。
 
 产物写入 <result_dir>/SVD_Calibration/：
   - measurement.json

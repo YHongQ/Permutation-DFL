@@ -14,6 +14,9 @@ DEFAULT_SVD_CONFIG_PATH = os.path.join(_CONFIG_DIRNAME, "config_svd.yaml")
 
 VALID_LEVELS = ("Low", "Medium", "High")
 
+# 2026-12-09-SVD: CIFAR10+AlexCifarNet 的实测 B/A（未列出任务时的回退倍率）。
+DEFAULT_SVD_TIME_RATIO = 10.940607701304
+
 _CACHED_DEFAULT_SVD_CONFIG: Optional["SVDConfig"] = None
 
 
@@ -29,6 +32,8 @@ class SVDConfig:
     niter: int = 2
     reference_level: str = "High"
     time_baseline_ms: Dict[str, float] = field(default_factory=dict)
+    # 固定实测倍率（来自 2026-12-09-SVD），不再由任务启动时标定得到。
+    time_ratio: Dict[str, Any] = field(default_factory=dict)
     fallback_per_layer_ms: float = 1.0
     fallback_ms_per_million_params: float = 10.0
     noise_std: float = 0.1
@@ -66,6 +71,21 @@ class SVDConfig:
         if len(clip) != 2 or clip[0] <= 0 or clip[1] < clip[0]:
             raise ValueError(f"noise_clip 必须为 [min,max] 且 0<min<=max, 实际: {clip}")
         baselines = {str(k): float(v) for k, v in (data.get("time_baseline_ms", {}) or {}).items()}
+        raw_ratio = data.get("time_ratio", {}) or {}
+        if isinstance(raw_ratio, (int, float)):
+            raw_ratio = {"default": float(raw_ratio)}
+        if not isinstance(raw_ratio, dict):
+            raise ValueError(f"time_ratio 必须是 dict 或正数, 实际: {raw_ratio}")
+        default_ratio = float(raw_ratio.get("default", DEFAULT_SVD_TIME_RATIO))
+        if default_ratio <= 0:
+            raise ValueError(f"time_ratio.default 必须 > 0, 实际: {default_ratio}")
+        by_task = {}
+        for key, value in (raw_ratio.get("by_task", {}) or {}).items():
+            ratio = float(value)
+            if ratio <= 0:
+                raise ValueError(f"time_ratio.by_task[{key}] 必须 > 0, 实际: {ratio}")
+            by_task[str(key)] = ratio
+        time_ratio = {"default": default_ratio, "by_task": by_task}
         benchmark = dict(data.get("benchmark", {}) or {})
         policy = benchmark.get("gpu_busy_policy")
         if policy is not None and str(policy).strip().lower() not in ("abort", "warn_and_continue"):
@@ -77,6 +97,7 @@ class SVDConfig:
             niter=niter,
             reference_level=reference_level,
             time_baseline_ms=baselines,
+            time_ratio=time_ratio,
             fallback_per_layer_ms=float(data.get("fallback_per_layer_ms", 1.0)),
             fallback_ms_per_million_params=float(data.get("fallback_ms_per_million_params", 10.0)),
             noise_std=noise_std,
@@ -92,6 +113,10 @@ class SVDConfig:
             "niter": self.niter,
             "reference_level": self.reference_level,
             "time_baseline_ms": dict(self.time_baseline_ms),
+            "time_ratio": {
+                "default": float(self.time_ratio.get("default", DEFAULT_SVD_TIME_RATIO)),
+                "by_task": dict(self.time_ratio.get("by_task", {}) or {}),
+            },
             "fallback_per_layer_ms": self.fallback_per_layer_ms,
             "fallback_ms_per_million_params": self.fallback_ms_per_million_params,
             "noise_std": self.noise_std,
@@ -107,6 +132,31 @@ class SVDConfig:
     def describe(self) -> str:
         return (f"rank_ratio={self.rank_ratio} | oversample={self.oversample} | "
                 f"niter={self.niter} | noise_std={self.noise_std}")
+
+
+def resolve_time_ratio(time_ratio: Any, dataset: str, model: str) -> Dict[str, Any]:
+    """按 dataset+model 选择固定实测倍率，返回可注入 params.calibration 的 dict。"""
+    if isinstance(time_ratio, (int, float)):
+        time_ratio = {"default": float(time_ratio)}
+    time_ratio = time_ratio or {}
+    if not isinstance(time_ratio, dict):
+        raise ValueError(f"time_ratio 必须是 dict 或正数, 实际: {time_ratio}")
+    default_ratio = float(time_ratio.get("default", DEFAULT_SVD_TIME_RATIO))
+    if default_ratio <= 0:
+        raise ValueError(f"time_ratio.default 必须 > 0, 实际: {default_ratio}")
+    by_task = time_ratio.get("by_task", {}) or {}
+    task_key = f"{dataset}+{model}"
+    raw = by_task.get(task_key)
+    match = "task" if raw is not None else "default"
+    ratio = default_ratio if raw is None else float(raw)
+    if ratio <= 0:
+        raise ValueError(f"time_ratio.by_task[{task_key}] 必须 > 0, 实际: {ratio}")
+    return {
+        "svd_to_train_batch128_ratio": ratio,
+        "source": "2026-12-09-SVD",
+        "task": task_key,
+        "match": match,
+    }
 
 
 def load_default_svd_config(refresh: bool = False) -> "SVDConfig":

@@ -263,12 +263,12 @@ def resolve_method(config: dict) -> str:
         config["tna"]["params"] = fedpfn_config.to_dict()
 
     if name == "svd":
-        from src.svd import SVDConfig, load_default_svd_config
+        from src.svd import SVDConfig, load_default_svd_config, resolve_time_ratio
 
         # 默认参数自动来自 config/config_svd.yaml; 允许在 svd: 段覆写单个参数
         svd_config = load_default_svd_config()
         overridable = ("rank_ratio", "oversample", "niter", "reference_level",
-                       "time_baseline_ms", "fallback_per_layer_ms",
+                       "time_baseline_ms", "time_ratio", "fallback_per_layer_ms",
                        "fallback_ms_per_million_params", "noise_std",
                        "noise_clip", "benchmark")
         svd_node = config.get("svd", {}) or {}
@@ -280,13 +280,17 @@ def resolve_method(config: dict) -> str:
             config["svd"]["overrides"] = user_params
 
         params = svd_config.to_dict()
-        # 任务前实测标定结果不属于 SVDConfig 超参，但会在 run_experiment
-        # 注入 params.calibration；resolve_method 可能被重复调用，必须保留。
+        # 固定实测倍率（2026-12-09-SVD）注入 params.calibration，供仿真时间计算；
+        # 显式 params.calibration 优先，且 resolve_method 重复调用时必须保留。
         existing_params = svd_node.get("params") or {}
         calibration = (existing_params.get("calibration")
                        if isinstance(existing_params, dict) else None)
-        if calibration is not None:
-            params["calibration"] = calibration
+        if calibration is None:
+            system = config.get("system", {}) or {}
+            calibration = resolve_time_ratio(
+                params.get("time_ratio"),
+                system.get("dataset"), system.get("model"))
+        params["calibration"] = calibration
         config["svd"]["params"] = params
 
     return name

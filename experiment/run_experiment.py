@@ -265,27 +265,21 @@ def main():
         result_dir = MakeOutDir(res_root, dataset, model,
                                 algorithm=algorithm, method=method_name)
 
-    # SVD 方法: 任务开始前对当前模型+数据做一次同机实测标定 (A/B 与 B/A).
-    # 标定结果写入 result_dir/SVD_Calibration/, 并注入 config 供仿真时间换算。
+    # SVD 方法: 使用 2026-12-09-SVD 的固定实测倍率 (B/A)，启动时不再实测。
+    # resolve_method 已按 dataset+model 注入 svd.params.calibration。
     if method_name == "svd":
-        from src.svd import calibrate_svd
-
         svd_params = (config.get("svd") or {}).get("params") or {}
-        existing_calibration = svd_params.get("calibration")
-        if args.resume and existing_calibration:
-            print("[run] 断点恢复: 复用 config.yaml 中已有的 SVD 标定结果")
-        else:
-            calibration = calibrate_svd(config, result_dir)
-            config.setdefault("svd", {}).setdefault("params", {})["calibration"] = calibration
-            print(
-                f"[run] SVD 任务前实测标定完成 | "
-                f"A={calibration['train_batch128_median_ms']:.4f}ms | "
-                f"B={calibration['svd_lowrank_median_ms']:.4f}ms | "
-                f"B/A={calibration['svd_to_train_batch128_ratio']:.4f} | "
-                f"文档={os.path.join(result_dir, 'SVD_Calibration')}"
-            )
-            if calibration.get("fallback_note"):
-                print(f"[run] 注意: {calibration['fallback_note']}")
+        calibration = svd_params.get("calibration") or {}
+        ratio = float(calibration.get("svd_to_train_batch128_ratio", 0.0))
+        if ratio <= 0:
+            raise RuntimeError(
+                "SVD 固定实测倍率缺失或非法，请检查 config/config_svd.yaml 的 time_ratio")
+        print(
+            f"[run] SVD 固定实测倍率 | B/A={ratio:.6f} | "
+            f"来源={calibration.get('source', '2026-12-09-SVD')} | "
+            f"任务={calibration.get('task', 'N/A')} | "
+            f"匹配={calibration.get('match', 'N/A')} | 启动时不再实测"
+        )
 
     # 保存配置副本
     with open(os.path.join(result_dir, "config.yaml"), "w", encoding="utf-8") as f:

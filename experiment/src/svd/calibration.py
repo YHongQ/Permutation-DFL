@@ -56,20 +56,40 @@ def _stats(values_ms):
 
 def time_callable(fn: Callable[[], object], device: torch.device,
                   warmup: int, repeat: int) -> dict:
-    """统一计时：CUDA 用 Event，CPU 用 perf_counter；返回毫秒统计。"""
-    for _ in range(warmup):
-        fn()
+    """统一计时：CUDA 用 Event，CPU 用 perf_counter；返回毫秒统计。
+
+    非默认 CUDA 设备（如 cuda:1）必须在该设备的 context 中创建/记录 Event，
+    否则会出现 `RuntimeError: CUDA error: device not ready`。若 Event 计时仍
+    失败，则退化为逐次 synchronize + perf_counter，保证标定不会因计时 API
+    失败而中断任务。
+    """
     if device.type == "cuda":
-        torch.cuda.synchronize(device)
-        starts = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
-        ends = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
-        for i in range(repeat):
-            starts[i].record()
-            fn()
-            ends[i].record()
-        torch.cuda.synchronize(device)
-        ms = [s.elapsed_time(e) for s, e in zip(starts, ends)]
+        torch.cuda.set_device(device)
+        with torch.cuda.device(device):
+            for _ in range(warmup):
+                fn()
+            torch.cuda.synchronize(device)
+            try:
+                starts = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
+                ends = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
+                for i in range(repeat):
+                    starts[i].record()
+                    fn()
+                    ends[i].record()
+                torch.cuda.synchronize(device)
+                ms = [s.elapsed_time(e) for s, e in zip(starts, ends)]
+            except RuntimeError:
+                # Event 在当前驱动/设备上不可用时，使用同步墙钟计时兜底。
+                ms = []
+                for _ in range(repeat):
+                    torch.cuda.synchronize(device)
+                    t0 = time.perf_counter()
+                    fn()
+                    torch.cuda.synchronize(device)
+                    ms.append((time.perf_counter() - t0) * 1000.0)
     else:
+        for _ in range(warmup):
+            fn()
         ms = []
         for _ in range(repeat):
             t0 = time.perf_counter()
@@ -224,9 +244,16 @@ def calibrate_svd(config: dict, result_dir: str,
     if device is None:
         device = torch.device(system.get("device", "cpu"))
     fallback_note = None
-    if device.type == "cuda" and not torch.cuda.is_available():
-        fallback_note = "配置请求 CUDA，但当前进程不可用；标定回退到 CPU。"
-        device = torch.device("cpu")
+    if device.type == "cuda":
+        cuda_ok = torch.cuda.is_available()
+        if cuda_ok and device.index is not None:
+            cuda_ok = device.index < torch.cuda.device_count()
+        if not cuda_ok:
+            fallback_note = "配置请求 CUDA，但当前进程不可用；标定回退到 CPU。"
+            device = torch.device("cpu")
+        else:
+            # 确保后续 .to(device) 与 Event 计时都在同一张卡上。
+            torch.cuda.set_device(device)
 
     num_class, image_dim, image_channel = assign_dataset(dataset)
     torch.manual_seed(seed)

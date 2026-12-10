@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import tempfile
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -69,6 +70,23 @@ def test_resolve_method_svd_branch():
     assert cfg["subset_construct"]["enabled"] is False
     assert cfg["dimat"]["enabled"] is False
     assert cfg["tna"]["enabled"] is False
+
+
+def test_cli_method_name_override_enables_svd():
+    """命令行 --method-name svd 应覆盖配置中的 none 并正常解析。"""
+    from run_experiment import apply_cli_overrides
+
+    cfg = {"method": {"name": "none"}, "system": {}, "client": {}}
+    args = SimpleNamespace(
+        num_client=None, dataset=None, model=None, i_seed=None,
+        non_iid_alpha=None, record_train_finish_interval=None,
+        num_round=None, lr=None, batch_size=None, num_local_epoch=None,
+        method_name="svd", algorithm=None)
+    overridden = apply_cli_overrides(cfg, args)
+    assert "method.name" in overridden
+    assert cfg["method"]["name"] == "svd"
+    assert resolve_method(cfg) == "svd"
+    assert cfg["svd"]["enabled"] is True
 
 
 def test_svd_task_configs_use_new_models():
@@ -175,6 +193,31 @@ def test_calibrate_svd_measures_and_writes_artifacts(monkeypatch):
         assert "实际测量情况" in md
         assert "T_svd_i" in md
         assert "SVD_Calibration" in result["artifact_dir"]
+
+
+def test_calibrate_svd_falls_back_for_invalid_cuda_index(monkeypatch):
+    """cuda:1 不存在时标定回退 CPU，不在无效设备上创建 Event。"""
+    from torch.utils.data import TensorDataset
+    from src.svd import calibration as cal
+
+    trainset = TensorDataset(
+        torch.randn(128, 1, 28, 28),
+        torch.randint(0, 10, (128,)))
+    monkeypatch.setattr(cal, "load_data", lambda *a, **k: (trainset, trainset))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+
+    cfg = {
+        "system": {"dataset": "FashionMNIST", "model": "LeNet",
+                   "data_dir": "/tmp", "i_seed": 7, "device": "cuda:1"},
+        "client": {"lr": 0.01, "momentum": 0.9},
+        "svd": {"params": {"rank_ratio": 0.3, "oversample": 10, "niter": 2}},
+    }
+    with tempfile.TemporaryDirectory(
+            dir="/mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/tmp") as td:
+        result = cal.calibrate_svd(cfg, td)
+        assert result["device"] == "cpu"
+        assert "回退" in result["fallback_note"]
 
 
 # ======================================================================

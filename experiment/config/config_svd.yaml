@@ -22,5 +22,23 @@ fallback_ms_per_million_params: 10.0
 noise_std: 0.1
 noise_clip: [0.5, 2.0]
 
+# 任务前标定协议：跳过启动/冷启动开销，多次采样并做稳定性复测。
+# A 用 warmup_train/discard_first_train/repeat_train；B 用 warmup_svd/discard_first_svd/repeat_svd。
+# max_cv 超过时自动追加 warmup 并重测，最多 retries 次。
+benchmark:
+  warmup_train: 10
+  discard_first_train: 5
+  repeat_train: 50
+  warmup_svd: 3
+  discard_first_svd: 2
+  repeat_svd: 20
+  max_cv: 0.25
+  retries: 2
+  # 标定前等待目标 GPU 空闲；超时后 strict_gpu_idle=true 则中止，false 则仅告警。
+  gpu_idle_util_percent: 10
+  gpu_idle_memory_mib: 512
+  gpu_idle_timeout_s: 30
+  strict_gpu_idle: true
+
 log:
   verbose: true

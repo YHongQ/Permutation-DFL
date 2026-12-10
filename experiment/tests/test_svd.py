@@ -26,6 +26,7 @@ from src.config_loader import load_config, resolve_method
 from src.models import AlexCifarNet, SVHNCNN, init_model
 from src.svd import (SVDConfig, average_factors, decompose_state_dict,
                      factors_byte_size, factors_to_state_dict)
+from src.svd.calibration import time_callable
 from src.time_estimator import (DEVICE_FREQUENCY, estimate_comm_time,
                                 estimate_svd_time)
 
@@ -44,6 +45,10 @@ def test_svd_config_defaults_and_validation():
     assert cfg.niter == 2
     assert cfg.reference_level == "High"
     assert "AlexCifarNet" in cfg.time_baseline_ms
+    assert cfg.benchmark["warmup_train"] == 10
+    assert cfg.benchmark["repeat_train"] == 50
+    assert cfg.benchmark["discard_first_train"] == 5
+    assert cfg.benchmark["strict_gpu_idle"] is True
 
     with pytest.raises(ValueError):
         SVDConfig.from_dict({"rank_ratio": 0})
@@ -53,6 +58,23 @@ def test_svd_config_defaults_and_validation():
         SVDConfig.from_dict({"noise_std": -0.1})
     with pytest.raises(ValueError):
         SVDConfig.from_dict({"noise_clip": [2.0, 0.5]})
+
+
+def test_time_callable_skips_startup_samples():
+    """warmup 与 discard_first 均不进入正式样本。"""
+    calls = []
+
+    def fn():
+        calls.append(1)
+
+    stats = time_callable(fn, torch.device("cpu"), warmup=2, repeat=4,
+                          discard_first=3, max_cv=10.0, retries=0)
+    assert len(calls) == 2 + 3 + 4
+    assert stats["repeat"] == 4
+    assert stats["warmup"] == 2
+    assert stats["discard_first"] == 3
+    assert len(stats["samples_ms"]) == 4
+    assert stats["stable"] is True
 
 
 def test_resolve_method_svd_branch():
@@ -172,7 +194,14 @@ def test_calibrate_svd_measures_and_writes_artifacts(monkeypatch):
         "system": {"dataset": "FashionMNIST", "model": "LeNet",
                    "data_dir": "/tmp", "i_seed": 7, "device": "cpu"},
         "client": {"lr": 0.01, "momentum": 0.9},
-        "svd": {"params": {"rank_ratio": 0.3, "oversample": 10, "niter": 2}},
+        "svd": {"params": {
+            "rank_ratio": 0.3, "oversample": 10, "niter": 2,
+            "benchmark": {
+                "warmup_train": 1, "discard_first_train": 1, "repeat_train": 5,
+                "warmup_svd": 1, "discard_first_svd": 0, "repeat_svd": 3,
+                "max_cv": 10.0, "retries": 0, "strict_gpu_idle": False,
+            },
+        }},
     }
 
     with tempfile.TemporaryDirectory(
@@ -188,9 +217,14 @@ def test_calibrate_svd_measures_and_writes_artifacts(monkeypatch):
         assert payload["actual_measurement"]["svd_to_train_batch128_ratio"] == \
             pytest.approx(result["svd_to_train_batch128_ratio"])
         assert payload["environment"]["device"] == "cpu"
+        assert payload["benchmark_protocol"]["repeat_train"] == 5
+        assert payload["gpu_interference"]["before"]["available"] is False
+        assert len(payload["actual_measurement"]["train_batch128"]["samples_ms"]) == 5
         md = open(os.path.join(td, "SVD_Calibration", "SVD_calibration_report.md"),
                   encoding="utf-8").read()
         assert "实际测量情况" in md
+        assert "GPU 干扰检查" in md
+        assert "计时稳定性" in md
         assert "T_svd_i" in md
         assert "SVD_Calibration" in result["artifact_dir"]
 
@@ -211,7 +245,14 @@ def test_calibrate_svd_falls_back_for_invalid_cuda_index(monkeypatch):
         "system": {"dataset": "FashionMNIST", "model": "LeNet",
                    "data_dir": "/tmp", "i_seed": 7, "device": "cuda:1"},
         "client": {"lr": 0.01, "momentum": 0.9},
-        "svd": {"params": {"rank_ratio": 0.3, "oversample": 10, "niter": 2}},
+        "svd": {"params": {
+            "rank_ratio": 0.3, "oversample": 10, "niter": 2,
+            "benchmark": {
+                "warmup_train": 1, "discard_first_train": 1, "repeat_train": 5,
+                "warmup_svd": 1, "discard_first_svd": 0, "repeat_svd": 3,
+                "max_cv": 10.0, "retries": 0, "strict_gpu_idle": False,
+            },
+        }},
     }
     with tempfile.TemporaryDirectory(
             dir="/mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/tmp") as td:

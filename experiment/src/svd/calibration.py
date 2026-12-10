@@ -23,6 +23,7 @@ import math
 import os
 import platform
 import statistics
+import subprocess
 import time
 from datetime import datetime
 from typing import Callable, Dict, Optional
@@ -39,65 +40,97 @@ from .factors import decompose_state_dict
 
 CALIBRATION_BATCH = 128
 
+DEFAULT_BENCHMARK = {
+    "warmup_train": 10,
+    "discard_first_train": 5,
+    "repeat_train": 50,
+    "warmup_svd": 3,
+    "discard_first_svd": 2,
+    "repeat_svd": 20,
+    "max_cv": 0.25,
+    "retries": 2,
+    "gpu_idle_util_percent": 10.0,
+    "gpu_idle_memory_mib": 512.0,
+    "gpu_idle_timeout_s": 30.0,
+    "strict_gpu_idle": True,
+}
 
-def _stats(values_ms):
+
+def _stats(values_ms, warmup, discard_first, attempt, max_cv):
     mean = statistics.mean(values_ms)
+    cv = statistics.pstdev(values_ms) / mean if mean else 0.0
     return {
-        "warmup": None,
+        "warmup": warmup,
+        "discard_first": discard_first,
         "repeat": len(values_ms),
         "mean_ms": mean,
         "median_ms": statistics.median(values_ms),
         "stdev_ms": statistics.pstdev(values_ms),
         "min_ms": min(values_ms),
         "max_ms": max(values_ms),
-        "cv": statistics.pstdev(values_ms) / mean if mean else 0.0,
+        "cv": cv,
+        "stable": cv <= float(max_cv),
+        "attempt": attempt,
+        "samples_ms": [round(float(v), 6) for v in values_ms],
     }
 
 
 def time_callable(fn: Callable[[], object], device: torch.device,
-                  warmup: int, repeat: int) -> dict:
-    """统一计时：CUDA 用 Event，CPU 用 perf_counter；返回毫秒统计。
+                  warmup: int, repeat: int, discard_first: int = 0,
+                  max_cv: float = 0.25, retries: int = 0) -> dict:
+    """稳定计时：跳过启动/冷启动，多次采样，CV 过高则追加 warmup 重测。
 
-    非默认 CUDA 设备（如 cuda:1）必须在该设备的 context 中创建/记录 Event，
-    否则会出现 `RuntimeError: CUDA error: device not ready`。若 Event 计时仍
-    失败，则退化为逐次 synchronize + perf_counter，保证标定不会因计时 API
-    失败而中断任务。
+    - warmup：预热 kernel/clock；
+    - discard_first：额外执行但不计时，专门跳过首批冷启动样本；
+    - repeat：正式采样次数；
+    - max_cv/retries：变异系数超限时加倍 warmup 复测，最多 retries 次。
+    CUDA 计时在目标设备 context 中创建 Event；Event 不可用时退化为逐次
+    synchronize + perf_counter。
     """
-    if device.type == "cuda":
-        torch.cuda.set_device(device)
-        with torch.cuda.device(device):
-            for _ in range(warmup):
-                fn()
-            torch.cuda.synchronize(device)
-            try:
-                starts = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
-                ends = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
-                for i in range(repeat):
-                    starts[i].record()
+    warmup = max(0, int(warmup))
+    repeat = max(1, int(repeat))
+    discard_first = max(0, int(discard_first))
+    retries = max(0, int(retries))
+    current_warmup = warmup
+
+    for attempt in range(retries + 1):
+        if device.type == "cuda":
+            torch.cuda.set_device(device)
+            with torch.cuda.device(device):
+                # 启动/冷启动阶段全部跳过，不进入统计样本。
+                for _ in range(current_warmup + discard_first):
                     fn()
-                    ends[i].record()
                 torch.cuda.synchronize(device)
-                ms = [s.elapsed_time(e) for s, e in zip(starts, ends)]
-            except RuntimeError:
-                # Event 在当前驱动/设备上不可用时，使用同步墙钟计时兜底。
-                ms = []
-                for _ in range(repeat):
+                try:
+                    starts = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
+                    ends = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
+                    for i in range(repeat):
+                        starts[i].record()
+                        fn()
+                        ends[i].record()
                     torch.cuda.synchronize(device)
-                    t0 = time.perf_counter()
-                    fn()
-                    torch.cuda.synchronize(device)
-                    ms.append((time.perf_counter() - t0) * 1000.0)
-    else:
-        for _ in range(warmup):
-            fn()
-        ms = []
-        for _ in range(repeat):
-            t0 = time.perf_counter()
-            fn()
-            ms.append((time.perf_counter() - t0) * 1000.0)
-    out = _stats(ms)
-    out["warmup"] = warmup
-    return out
+                    ms = [s.elapsed_time(e) for s, e in zip(starts, ends)]
+                except RuntimeError:
+                    ms = []
+                    for _ in range(repeat):
+                        torch.cuda.synchronize(device)
+                        t0 = time.perf_counter()
+                        fn()
+                        torch.cuda.synchronize(device)
+                        ms.append((time.perf_counter() - t0) * 1000.0)
+        else:
+            for _ in range(current_warmup + discard_first):
+                fn()
+            ms = []
+            for _ in range(repeat):
+                t0 = time.perf_counter()
+                fn()
+                ms.append((time.perf_counter() - t0) * 1000.0)
+
+        out = _stats(ms, current_warmup, discard_first, attempt, max_cv)
+        if out["stable"] or attempt >= retries:
+            return out
+        current_warmup = max(current_warmup * 2, current_warmup + 5)
 
 
 def _environment(device: torch.device) -> dict:
@@ -120,6 +153,100 @@ def _environment(device: torch.device) -> dict:
             "device_memory_gib": round(props.total_memory / 1024 ** 3, 2),
         })
     return info
+
+
+def _to_float(value):
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _nvidia_smi(args):
+    try:
+        out = subprocess.run(["nvidia-smi"] + list(args), capture_output=True,
+                             text=True, timeout=5)
+        if out.returncode != 0:
+            return {"ok": False, "error": out.stderr.strip() or "nvidia-smi 失败"}
+        return {"ok": True, "stdout": out.stdout.strip()}
+    except Exception as exc:  # nvidia-smi 不存在或沙箱限制
+        return {"ok": False, "error": str(exc)}
+
+
+def _gpu_snapshot(device: torch.device) -> dict:
+    """读取目标 GPU 的利用率/显存/时钟与占用进程（尽力而为）。"""
+    if device.type != "cuda":
+        return {"available": False, "reason": "CPU device"}
+    idx = device.index if device.index is not None else 0
+    query = ("utilization.gpu,memory.used,memory.total,clocks.sm,"
+             "clocks.max.sm,temperature.gpu,power.draw")
+    result = _nvidia_smi([f"--id={idx}", f"--query-gpu={query}",
+                          "--format=csv,noheader,nounits"])
+    snap = {"available": result["ok"], "index": idx, "error": result.get("error")}
+    if result["ok"] and result["stdout"]:
+        parts = [p.strip() for p in result["stdout"].splitlines()[0].split(",")]
+        keys = ["utilization.gpu", "memory.used", "memory.total",
+                "clocks.sm", "clocks.max.sm", "temperature.gpu", "power.draw"]
+        snap.update({k: _to_float(v) for k, v in zip(keys, parts)})
+
+    apps_result = _nvidia_smi([f"--id={idx}",
+                               "--query-compute-apps=pid,used_memory",
+                               "--format=csv,noheader,nounits"])
+    apps = []
+    if apps_result["ok"] and apps_result["stdout"]:
+        for line in apps_result["stdout"].splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 2:
+                apps.append({"pid": int(parts[0]) if parts[0].isdigit() else parts[0],
+                             "used_memory_mib": _to_float(parts[1])})
+    snap["compute_apps"] = apps
+    return snap
+
+
+def _gpu_busy(snap: dict, bench: dict):
+    util = float(snap.get("utilization.gpu") or 0.0)
+    mem = float(snap.get("memory.used") or 0.0)
+    app_mem = sum(float(a.get("used_memory_mib") or 0.0)
+                  for a in snap.get("compute_apps", []))
+    metrics = {
+        "utilization_percent": util,
+        "memory_used_mib": mem,
+        "compute_app_memory_mib": app_mem,
+    }
+    busy = (util > float(bench.get("gpu_idle_util_percent", 10.0))
+            or mem > float(bench.get("gpu_idle_memory_mib", 512.0))
+            or app_mem > float(bench.get("gpu_idle_memory_mib", 512.0)))
+    return busy, metrics
+
+
+def _wait_gpu_idle(device: torch.device, bench: dict) -> dict:
+    """标定前等待目标 GPU 空闲，记录干扰进程；strict 模式下忙则中止。"""
+    snap = _gpu_snapshot(device)
+    if device.type != "cuda" or not snap.get("available"):
+        snap["busy"] = False
+        snap["waited_seconds"] = 0.0
+        return snap
+
+    strict = bool(bench.get("strict_gpu_idle", True))
+    timeout = float(bench.get("gpu_idle_timeout_s", 30.0))
+    deadline = time.monotonic() + timeout
+    waited = 0.0
+    busy, metrics = _gpu_busy(snap, bench)
+    while strict and busy and time.monotonic() < deadline:
+        time.sleep(2.0)
+        waited = min(timeout, time.monotonic() - (deadline - timeout))
+        snap = _gpu_snapshot(device)
+        busy, metrics = _gpu_busy(snap, bench)
+
+    snap["busy"] = busy
+    snap["busy_metrics"] = metrics
+    snap["waited_seconds"] = round(waited, 2)
+    if busy and strict:
+        raise RuntimeError(
+            f"目标 GPU {device} 仍有负载，拒绝在不稳定环境下标定: {metrics}; "
+            f"占用进程={snap.get('compute_apps')}"
+        )
+    return snap
 
 
 def _flops_for(model_name: str, image_dim: int) -> float:
@@ -161,6 +288,30 @@ def _write_report(out_dir: str, payload: dict):
         f"| 计算设备 | {env['device']} |",
         f"| 设备名称 | {env.get('device_name', 'CPU')} |",
         "",
+        "### GPU 干扰检查",
+        "",
+    ]
+    gpu = payload.get("gpu_interference", {}) or {}
+    before = gpu.get("before", {}) or {}
+    after = gpu.get("after", {}) or {}
+
+    def _gpu_cell(snap, key, default="N/A"):
+        val = snap.get(key, default)
+        return default if val is None else str(val)
+
+    lines += [
+        "| 项 | 标定前 | 标定后 |",
+        "|---|---|---|",
+        f"| nvidia-smi 可用 | {_gpu_cell(before, 'available')} | {_gpu_cell(after, 'available')} |",
+        f"| GPU 利用率 (%) | {_gpu_cell(before, 'utilization.gpu')} | {_gpu_cell(after, 'utilization.gpu')} |",
+        f"| 已用显存 (MiB) | {_gpu_cell(before, 'memory.used')} | {_gpu_cell(after, 'memory.used')} |",
+        f"| SM 时钟 (MHz) | {_gpu_cell(before, 'clocks.sm')} | {_gpu_cell(after, 'clocks.sm')} |",
+        f"| 其他计算进程数 | {len(before.get('compute_apps', []))} | {len(after.get('compute_apps', []))} |",
+        f"| 等待空闲耗时 (s) | {_gpu_cell(before, 'waited_seconds', 0.0)} | - |",
+        "",
+        "标定前会等待目标 GPU 进入空闲状态；若存在其他计算进程或利用率/显存超阈值，"
+        "配置 `benchmark.strict_gpu_idle=true` 时将中止标定并记录占用进程。",
+        "",
         "## 3. 实际测量情况",
         "",
         "| 量 | 含义 | 实测 median |",
@@ -172,9 +323,23 @@ def _write_report(out_dir: str, payload: dict):
         f"| B/A | 一次 SVD 相当于多少个 batch128 训练步 | "
         f"{actual['svd_to_train_batch128_ratio']:.6f} |",
         "",
-        f"计时口径：warmup={actual['train_batch128']['warmup']}/"
-        f"{actual['svd_lowrank']['warmup']}，repeat={actual['train_batch128']['repeat']}/"
-        f"{actual['svd_lowrank']['repeat']}，取 median。",
+        "### 计时稳定性",
+        "",
+        "| 量 | warmup | 跳过冷启动 | 正式采样 | 重测次数 | CV | min / median / max (ms) | 稳定 |",
+        "|---|---:|---:|---:|---:|---:|---|---|",
+    ]
+    for label, key in (("A 训练步", "train_batch128"), ("B 截断SVD", "svd_lowrank")):
+        t = actual[key]
+        lines.append(
+            f"| {label} | {t['warmup']} | {t['discard_first']} | {t['repeat']} | "
+            f"{t['attempt']} | {t['cv']:.4f} | "
+            f"{t['min_ms']:.4f} / {t['median_ms']:.4f} / {t['max_ms']:.4f} | "
+            f"{t['stable']} |")
+    lines += [
+        "",
+        "说明：warmup 与跳过的冷启动样本均不进入统计；CV 超过 `benchmark.max_cv` "
+        "时自动加倍 warmup 重测。所有正式样本保存在 `measurement.json` 的 "
+        "`samples_ms` 中。",
         "",
         "## 4. 仿真换算公式与方法",
         "",
@@ -255,6 +420,11 @@ def calibrate_svd(config: dict, result_dir: str,
             # 确保后续 .to(device) 与 Event 计时都在同一张卡上。
             torch.cuda.set_device(device)
 
+    bench = dict(DEFAULT_BENCHMARK)
+    bench.update(svd_cfg.get("benchmark") or {})
+    # 标定前先等目标 GPU 空闲；strict 模式下若仍忙会直接中止，避免污染 A/B。
+    gpu_before = _wait_gpu_idle(device, bench)
+
     num_class, image_dim, image_channel = assign_dataset(dataset)
     torch.manual_seed(seed)
 
@@ -285,7 +455,14 @@ def calibrate_svd(config: dict, result_dir: str,
         loss.backward()
         optimizer.step()
 
-    t_train = time_callable(train_step, device, warmup=2, repeat=5)
+    t_train = time_callable(
+        train_step, device,
+        warmup=int(bench["warmup_train"]),
+        repeat=int(bench["repeat_train"]),
+        discard_first=int(bench["discard_first_train"]),
+        max_cv=float(bench["max_cv"]),
+        retries=int(bench["retries"]),
+    )
 
     # B: 一次完整模型 30% 截断 SVD，口径与 2026-12-09-SVD 报告一致
     lowrank_cfg = {
@@ -297,7 +474,23 @@ def calibrate_svd(config: dict, result_dir: str,
     def svd_step():
         return decompose_state_dict(model, lowrank_cfg)
 
-    t_svd = time_callable(svd_step, device, warmup=1, repeat=3)
+    t_svd = time_callable(
+        svd_step, device,
+        warmup=int(bench["warmup_svd"]),
+        repeat=int(bench["repeat_svd"]),
+        discard_first=int(bench["discard_first_svd"]),
+        max_cv=float(bench["max_cv"]),
+        retries=int(bench["retries"]),
+    )
+
+    gpu_after = _gpu_snapshot(device)
+    after_busy, after_metrics = _gpu_busy(gpu_after, bench)
+    gpu_after["busy"] = after_busy
+    gpu_after["busy_metrics"] = after_metrics
+    if after_busy:
+        note = ("测量期间目标 GPU 出现其他负载，A/B 可能受影响；"
+                f"状态={after_metrics}，进程={gpu_after.get('compute_apps')}")
+        fallback_note = (fallback_note + " " if fallback_note else "") + note
 
     a_ms = float(t_train["median_ms"])
     b_ms = float(t_svd["median_ms"])
@@ -326,6 +519,8 @@ def calibrate_svd(config: dict, result_dir: str,
         "calibration_batch": CALIBRATION_BATCH,
         "device": str(device),
         "environment": _environment(device),
+        "benchmark_protocol": bench,
+        "gpu_interference": {"before": gpu_before, "after": gpu_after},
         "fallback_note": fallback_note,
         "svd_params": lowrank_cfg,
         "actual_measurement": {

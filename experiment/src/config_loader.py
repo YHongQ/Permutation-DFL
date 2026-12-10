@@ -270,7 +270,7 @@ def resolve_method(config: dict) -> str:
         overridable = ("rank_ratio", "oversample", "niter", "reference_level",
                        "time_baseline_ms", "fallback_per_layer_ms",
                        "fallback_ms_per_million_params", "noise_std",
-                       "noise_clip")
+                       "noise_clip", "benchmark")
         svd_node = config.get("svd", {}) or {}
         user_params = {k: v for k, v in svd_node.items()
                        if k in overridable}

@@ -33,6 +33,8 @@ class SVDConfig:
     fallback_ms_per_million_params: float = 10.0
     noise_std: float = 0.1
     noise_clip: Tuple[float, float] = (0.5, 2.0)
+    # 任务前标定协议参数（与运行时标定结果 calibration 区分）
+    benchmark: Dict[str, Any] = field(default_factory=dict)
     log: LogConfig = field(default_factory=LogConfig)
 
     @classmethod
@@ -64,6 +66,7 @@ class SVDConfig:
         if len(clip) != 2 or clip[0] <= 0 or clip[1] < clip[0]:
             raise ValueError(f"noise_clip 必须为 [min,max] 且 0<min<=max, 实际: {clip}")
         baselines = {str(k): float(v) for k, v in (data.get("time_baseline_ms", {}) or {}).items()}
+        benchmark = dict(data.get("benchmark", {}) or {})
         return cls(
             rank_ratio=rank_ratio,
             oversample=oversample,
@@ -74,6 +77,7 @@ class SVDConfig:
             fallback_ms_per_million_params=float(data.get("fallback_ms_per_million_params", 10.0)),
             noise_std=noise_std,
             noise_clip=(clip[0], clip[1]),
+            benchmark=benchmark,
             log=LogConfig(**(data.get("log", {}) or {})),
         )
 
@@ -88,6 +92,7 @@ class SVDConfig:
             "fallback_ms_per_million_params": self.fallback_ms_per_million_params,
             "noise_std": self.noise_std,
             "noise_clip": list(self.noise_clip),
+            "benchmark": dict(self.benchmark),
             "log": {"verbose": self.log.verbose},
         }
 

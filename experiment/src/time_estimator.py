@@ -242,6 +242,19 @@ def _svd_cfg_get(cfg, key: str, default):
     return getattr(cfg, key, default)
 
 
+def _svd_ratio_from_cfg(svd_cfg):
+    """读取任务前标定得到的 B/A 比值（SVD / batch128 训练步）。"""
+    calib = _svd_cfg_get(svd_cfg, "calibration", None) or {}
+    if isinstance(calib, dict):
+        raw = calib.get("svd_to_train_batch128_ratio")
+    else:
+        raw = getattr(calib, "svd_to_train_batch128_ratio", None)
+    if raw is None:
+        return None
+    ratio = float(raw)
+    return ratio if ratio > 0 else None
+
+
 def estimate_svd_time(
     model_name: str,
     compute_level: str,
@@ -250,16 +263,35 @@ def estimate_svd_time(
     image_dim: int = None,
     num_layers: int = None,
     decomposed_params: int = None,
+    client_train_time: float = None,
+    num_batch_steps: int = None,
 ) -> float:
     """估算一次 30% 截断 SVD 分解耗时 (秒).
 
-    基准来自 RTX 4090 实测的逐层 lowrank_ms 之和; 按设备频率反比缩放,
-    并乘以客户端异构因子与 N(1, noise_std) 高斯采样 (裁剪到 noise_clip).
-    未实测的模型用 fallback 公式: n_layers × fallback_per_layer_ms
-    + decomposed_params(M) × fallback_ms_per_million_params.
+    首选口径（任务前实测标定已注入 svd_cfg.calibration）:
+        T_batch_i = C_i / steps_i
+        T_svd_i   = T_batch_i * (B/A) * noise
+    其中 C_i 是客户端本轮模拟本地训练总时间, steps_i=ceil(D_i*R_i/128),
+    B/A 是同机实测的“一次 SVD / 一次 batch128 训练步”比值。
+    设备异构通过 C_i 本身生效：弱设备 C_i 更大, T_svd_i 也更长。
 
-    注意: 与训练时间的 F/(f/32) 仿真口径不同, 通信时间模拟不受本函数影响.
+    兼容回退（无标定结果时）:
+        使用 time_baseline_ms 绝对实测毫秒数, 按 f_ref/f_i 与异构因子缩放。
+
+    注意: 通信时间模拟不受本函数影响。
     """
+    noise_std = float(_svd_cfg_get(svd_cfg, "noise_std", 0.1))
+    clip = tuple(_svd_cfg_get(svd_cfg, "noise_clip", (0.5, 2.0)) or (0.5, 2.0))
+    scale = float(np.random.normal(1.0, noise_std)) if noise_std > 0 else 1.0
+    scale = float(np.clip(scale, clip[0], clip[1]))
+
+    ratio = _svd_ratio_from_cfg(svd_cfg)
+    if (ratio is not None and client_train_time is not None
+            and num_batch_steps is not None and num_batch_steps > 0):
+        t_batch = max(0.0, float(client_train_time)) / int(num_batch_steps)
+        return t_batch * ratio * scale
+
+    # ---- 兼容回退：绝对基准 + 频率缩放 ----
     baselines = _svd_cfg_get(svd_cfg, "time_baseline_ms", {}) or {}
     base_ms = baselines.get(model_name)
     if base_ms is None:
@@ -276,11 +308,6 @@ def estimate_svd_time(
     f_i = DEVICE_FREQUENCY.get(compute_level, DEVICE_FREQUENCY["Medium"]) * float(heterogeneity_factor)
     if f_i <= 0:
         return 0.0
-
-    noise_std = float(_svd_cfg_get(svd_cfg, "noise_std", 0.1))
-    clip = tuple(_svd_cfg_get(svd_cfg, "noise_clip", (0.5, 2.0)) or (0.5, 2.0))
-    scale = float(np.random.normal(1.0, noise_std)) if noise_std > 0 else 1.0
-    scale = float(np.clip(scale, clip[0], clip[1]))
     return base_ms / 1000.0 * (f_ref / f_i) * scale
 
 

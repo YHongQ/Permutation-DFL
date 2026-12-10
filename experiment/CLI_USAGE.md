@@ -66,7 +66,8 @@ pkill -f run_experiment.py
 | `--num-round` | int | `system.num_round` | `--num-round 500` |
 
 - 连字符与下划线写法等价（`--num-client` = `--num_client`）；
-- `--method-name` 仅接受 `none`/`pan`/`subset`/`dimat`/`tna`/`svd`，非法值直接报错退出；`tna`（TNA-PFN）与 `svd`（30% 截断低秩分解）均已实现；`svd` 超参见 `config/config_svd.yaml`，任务示例配置 `config/config_svd_svhn.yaml`、`config_svd_cifar100.yaml`、`config_svd_tinyimagenet.yaml`；分解时间按设备异构与高斯采样计入训练后仿真时间，通信时间模拟保持不变；
+- `--method-name` 仅接受 `none`/`pan`/`subset`/`dimat`/`tna`/`svd`，非法值直接报错退出；`tna`（TNA-PFN）与 `svd`（30% 截断低秩分解）均已实现；`svd` 超参见 `config/config_svd.yaml`，任务示例配置 `config/config_svd_svhn.yaml`、`config_svd_cifar100.yaml`、`config_svd_tinyimagenet.yaml`；
+- `svd` 任务开始前会用当前模型+数据集实测 `A=batch128 一次本地训练步`、`B=一次完整模型 30% 截断 SVD`，写入 `<result_dir>/SVD_Calibration/`（`measurement.json` 与 `SVD_calibration_report.md`）；仿真时 `T_svd=(C/steps)*(B/A)*noise`，其中 `C` 为客户端模拟本地训练总时间、`steps=ceil(D*R/128)`，设备异构通过 `C` 生效，通信时间模拟保持不变；
 - `--method-name pan` 时模型自动切换为带位置编码的变体（`AlexCifarNet`→`AlexCifarNetPAN`、`LeNet`→`LeNetPAN`、`ResNet8`→`ResNet8PAN`、`ResNet18/34/50/101/152`→对应 `*PAN`），目录名随之体现；无 PAN 变体的模型（CNN/MobileNetV2/VGG*）会明确报错；
 - `--method-name dimat` 时启用 DIMAT 去中心化迭代合并-训练（合并轮激活匹配对齐后加权平均，非合并轮跳过聚合），宿主算法仅 `dfedavg`/`dsgd`（其他算法启动报错）；超参默认取自 `config/config_dimat.yaml`（`warmup_rounds=20`、`merge_every=1`、`align_target=local`、`probe_size=256`），运行期生效值随结果输出 `config_dimat.yaml`；
 - PAN 超参默认取自 `config/config_pan.yaml`（`pe_op="mul"`、`pe_alpha=0.1`，与论文主实验对齐），位置编码不进 state_dict，通信量与基线一致；

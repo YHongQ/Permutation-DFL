@@ -6,7 +6,12 @@ rank_ratio: 0.3
 oversample: 10
 niter: 2
 
-# 分解时间仿真: t = base_ms/1000 * (f_ref/f_i) * N(1, noise_std) (裁剪到 noise_clip)
+# 分解时间仿真（任务开始前实测标定）:
+#   A = batch128 一次本地训练步实测时间, B = 一次完整模型 30% 截断 SVD 实测时间
+#   T_svd = (C / steps) * (B/A) * clip(N(1, noise_std), noise_clip)
+#   C=客户端模拟本地训练总时间, steps=ceil(D*R/128)
+# 标定结果写入 <result_dir>/SVD_Calibration/, 并注入 svd.params.calibration。
+# 下列 time_baseline_ms 仅作为无标定结果时的兼容回退（绝对时间 + 频率缩放）。
 reference_level: "High"
 time_baseline_ms:
   AlexCifarNet: 19.4377

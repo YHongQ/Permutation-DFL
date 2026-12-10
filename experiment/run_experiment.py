@@ -265,6 +265,28 @@ def main():
         result_dir = MakeOutDir(res_root, dataset, model,
                                 algorithm=algorithm, method=method_name)
 
+    # SVD 方法: 任务开始前对当前模型+数据做一次同机实测标定 (A/B 与 B/A).
+    # 标定结果写入 result_dir/SVD_Calibration/, 并注入 config 供仿真时间换算。
+    if method_name == "svd":
+        from src.svd import calibrate_svd
+
+        svd_params = (config.get("svd") or {}).get("params") or {}
+        existing_calibration = svd_params.get("calibration")
+        if args.resume and existing_calibration:
+            print("[run] 断点恢复: 复用 config.yaml 中已有的 SVD 标定结果")
+        else:
+            calibration = calibrate_svd(config, result_dir)
+            config.setdefault("svd", {}).setdefault("params", {})["calibration"] = calibration
+            print(
+                f"[run] SVD 任务前实测标定完成 | "
+                f"A={calibration['train_batch128_median_ms']:.4f}ms | "
+                f"B={calibration['svd_lowrank_median_ms']:.4f}ms | "
+                f"B/A={calibration['svd_to_train_batch128_ratio']:.4f} | "
+                f"文档={os.path.join(result_dir, 'SVD_Calibration')}"
+            )
+            if calibration.get("fallback_note"):
+                print(f"[run] 注意: {calibration['fallback_note']}")
+
     # 保存配置副本
     with open(os.path.join(result_dir, "config.yaml"), "w", encoding="utf-8") as f:
         yaml.dump(config, f, allow_unicode=True, default_flow_style=False)

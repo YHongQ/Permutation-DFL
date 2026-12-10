@@ -10,6 +10,7 @@
 运行: cd experiment && python -m pytest tests/test_svd.py -v
 """
 
+import json
 import os
 import sys
 import tempfile
@@ -59,8 +60,10 @@ def test_resolve_method_svd_branch():
     assert resolve_method(cfg) == "svd"
     assert cfg["svd"]["enabled"] is True
     assert cfg["svd"]["params"]["rank_ratio"] == pytest.approx(0.3)
-    # 幂等
+    # 幂等，且重复解析不能丢失任务前标定结果
+    cfg["svd"]["params"]["calibration"] = {"svd_to_train_batch128_ratio": 3.0}
     assert resolve_method(cfg) == "svd"
+    assert cfg["svd"]["params"]["calibration"]["svd_to_train_batch128_ratio"] == pytest.approx(3.0)
     # 与旧方法互斥
     assert cfg["pan"]["enabled"] is False
     assert cfg["subset_construct"]["enabled"] is False
@@ -99,6 +102,21 @@ def test_estimate_svd_time_scales_with_device(monkeypatch):
     assert slow_client == pytest.approx(base_s * 2.0)
 
 
+def test_estimate_svd_time_uses_measured_ratio(monkeypatch):
+    """任务前标定口径: T_svd = (C/steps) * (B/A)，弱设备通过更大的 C 生效。"""
+    cfg = SVDConfig.from_yaml().to_dict()
+    cfg.update({"noise_std": 0.0,
+                "calibration": {"svd_to_train_batch128_ratio": 10.0}})
+    monkeypatch.setattr(np.random, "normal", lambda *a, **k: 1.0)
+
+    t1 = estimate_svd_time("AnyModel", "Low", 0.5, cfg,
+                           client_train_time=2.0, num_batch_steps=4)
+    t2 = estimate_svd_time("AnyModel", "High", 1.0, cfg,
+                           client_train_time=4.0, num_batch_steps=4)
+    assert t1 == pytest.approx(5.0)   # (2/4) * 10
+    assert t2 == pytest.approx(10.0)  # (4/4) * 10；设备弱已反映在 C 中
+
+
 def test_estimate_svd_time_noise_is_clipped(monkeypatch):
     cfg = SVDConfig.from_dict({**SVDConfig.from_yaml().to_dict(),
                                "noise_std": 0.5, "noise_clip": [0.5, 2.0]})
@@ -121,6 +139,42 @@ def test_estimate_svd_time_fallback_and_comm_unchanged(monkeypatch):
     assert fallback == pytest.approx((4.0 + 0.5 * 10.0) / 1000.0)
     # 通信估计公式保持原样，不受 SVD 配置影响
     assert estimate_comm_time(1_000_000, 1_000_000, 1.0) == pytest.approx(1.0)
+
+
+def test_calibrate_svd_measures_and_writes_artifacts(monkeypatch):
+    """标定模块只用当前模型+数据，写出实测 JSON 与换算说明文档。"""
+    from torch.utils.data import TensorDataset
+    from src.svd import calibration as cal
+
+    trainset = TensorDataset(
+        torch.randn(256, 1, 28, 28),
+        torch.randint(0, 10, (256,)))
+    monkeypatch.setattr(cal, "load_data", lambda *a, **k: (trainset, trainset))
+    cfg = {
+        "system": {"dataset": "FashionMNIST", "model": "LeNet",
+                   "data_dir": "/tmp", "i_seed": 7, "device": "cpu"},
+        "client": {"lr": 0.01, "momentum": 0.9},
+        "svd": {"params": {"rank_ratio": 0.3, "oversample": 10, "niter": 2}},
+    }
+
+    with tempfile.TemporaryDirectory(
+            dir="/mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/tmp") as td:
+        result = cal.calibrate_svd(cfg, td)
+        assert result["calibration_batch"] == 128
+        assert result["train_batch128_median_ms"] > 0
+        assert result["svd_lowrank_median_ms"] > 0
+        assert result["svd_to_train_batch128_ratio"] > 0
+
+        payload = json.load(open(os.path.join(td, "SVD_Calibration", "measurement.json"),
+                                 encoding="utf-8"))
+        assert payload["actual_measurement"]["svd_to_train_batch128_ratio"] == \
+            pytest.approx(result["svd_to_train_batch128_ratio"])
+        assert payload["environment"]["device"] == "cpu"
+        md = open(os.path.join(td, "SVD_Calibration", "SVD_calibration_report.md"),
+                  encoding="utf-8").read()
+        assert "实际测量情况" in md
+        assert "T_svd_i" in md
+        assert "SVD_Calibration" in result["artifact_dir"]
 
 
 # ======================================================================
@@ -196,16 +250,21 @@ def test_client_svd_config_and_checkpoint_state():
         device=torch.device("cpu"), config=cfg,
         result_dir=tempfile.mkdtemp(prefix="svd_test_", dir="/mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/tmp"),
         init_seed=42, verbose=False)
-    svd_cfg = cfg["svd"]["params"]
+    svd_cfg = dict(cfg["svd"]["params"])
+    svd_cfg["noise_std"] = 0.0  # 线性关系断言需关闭高斯采样
+    svd_cfg["calibration"] = {"svd_to_train_batch128_ratio": 10.0}
     client.set_svd_config(svd_cfg, enabled=True)
     assert client._svd_enabled is True
 
-    # 有训练轮次: 分解时间估计非零; DSpodFL 本轮不训练: 清零而不复用旧值.
-    assert client.simulate_svd_time() > 0
+    # 实测比值口径: C 翻倍 => T_svd 翻倍; DSpodFL 不训练时清零不复用旧值.
+    t1 = client.simulate_svd_time(train_time=2.0)
+    t2 = client.simulate_svd_time(train_time=4.0)
+    assert t1 > 0
+    assert t2 == pytest.approx(t1 * 2.0)
     assert client._last_svd_time > 0
     client._dspodfl_enabled = True
     client._v_i_k = 0
-    assert client.simulate_svd_time() == 0.0
+    assert client.simulate_svd_time(train_time=4.0) == 0.0
     assert client._last_svd_time == 0.0
     client._dspodfl_enabled = False
 
@@ -225,6 +284,7 @@ def test_client_svd_config_and_checkpoint_state():
     state = client.get_state()
     assert state["svd_enabled"] is True
     assert state["svd_cfg"]["rank_ratio"] == pytest.approx(0.3)
+    assert state["svd_cfg"]["calibration"]["svd_to_train_batch128_ratio"] == pytest.approx(10.0)
 
     client2 = AsyncDFLClient(
         client_id=1, model_name="SVHNCNN", dataset_name="SVHN",

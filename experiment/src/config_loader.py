@@ -271,12 +271,22 @@ def resolve_method(config: dict) -> str:
                        "time_baseline_ms", "fallback_per_layer_ms",
                        "fallback_ms_per_million_params", "noise_std",
                        "noise_clip")
-        user_params = {k: v for k, v in config.get("svd", {}).items()
+        svd_node = config.get("svd", {}) or {}
+        user_params = {k: v for k, v in svd_node.items()
                        if k in overridable}
         if user_params:
             svd_config = SVDConfig.from_dict(
                 {**svd_config.to_dict(), **user_params})
             config["svd"]["overrides"] = user_params
-        config["svd"]["params"] = svd_config.to_dict()
+
+        params = svd_config.to_dict()
+        # 任务前实测标定结果不属于 SVDConfig 超参，但会在 run_experiment
+        # 注入 params.calibration；resolve_method 可能被重复调用，必须保留。
+        existing_params = svd_node.get("params") or {}
+        calibration = (existing_params.get("calibration")
+                       if isinstance(existing_params, dict) else None)
+        if calibration is not None:
+            params["calibration"] = calibration
+        config["svd"]["params"] = params
 
     return name

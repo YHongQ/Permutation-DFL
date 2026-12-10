@@ -10,6 +10,7 @@
 
 import os
 import copy
+import math
 import random
 import logging
 from collections import defaultdict
@@ -622,7 +623,13 @@ class AsyncDFLClient:
         if not enabled:
             return
         cfg = SVDConfig.from_dict(self._svd_cfg or {})
-        self._svd_cfg = cfg.to_dict()
+        normalized = cfg.to_dict()
+        # 任务前实测标定结果由 run_experiment 注入, SVDConfig 不负责校验,
+        # 这里原样保留, 供 estimate_svd_time() 使用 B/A 比值。
+        calibration = (self._svd_cfg or {}).get("calibration")
+        if calibration is not None:
+            normalized["calibration"] = calibration
+        self._svd_cfg = normalized
         self.logger.info(
             f"SVD 已启用 | {cfg.describe()}",
             extra={"tag": "SVD配置"},
@@ -1234,12 +1241,12 @@ class AsyncDFLClient:
             return float(np.random.normal(self._train_time_mean, self._train_time_std))
         return 0.0
 
-    def simulate_svd_time(self) -> float:
+    def simulate_svd_time(self, train_time: float = None) -> float:
         """估算本轮训练后 30% 截断 SVD 分解耗时 (秒).
 
-        仅 svd 方法启用时返回非零; DSpodFL v_i(k)=0 (本轮不训练) 时返回 0.
-        时间基准来自 RTX 4090 实测, 按设备等级/异构因子缩放并做高斯采样;
-        与通信时间模拟无关.
+        首选口径: T_svd = (C/steps) * (B/A) * noise, 其中 C 是本轮模拟
+        本地训练总时间, steps=ceil(D*R/128), B/A 来自任务前同机实测标定。
+        弱设备 C 更大, 因而 T_svd 更长; DSpodFL v_i(k)=0 时返回 0。
         """
         if not self._svd_enabled:
             self._last_svd_time = 0.0
@@ -1249,6 +1256,26 @@ class AsyncDFLClient:
             # 会把旧值当作本轮 SVD 时间写入记录.
             self._last_svd_time = 0.0
             return 0.0
+
+        num_samples = self.get_real_trainset_size()
+        if self._dspodfl_enabled:
+            num_epochs = self._local_epochs_k if self._v_i_k == 1 else 0
+        else:
+            num_epochs = self._num_local_epoch
+        steps = max(1, math.ceil(num_samples * num_epochs / 128.0))
+
+        if train_time is None:
+            train_time = getattr(self, "_last_train_time", 0.0)
+        if train_time is None or train_time <= 0:
+            train_time = estimate_compute_time(
+                model_name=self._model_name,
+                num_samples=num_samples,
+                num_epochs=num_epochs,
+                compute_level=self._compute_level,
+                heterogeneity_factor=self._heterogeneity_factor,
+                image_dim=self._image_dim,
+            )
+
         num_layers = 0
         decomposed_params = 0
         for module in self._model.modules():
@@ -1263,10 +1290,20 @@ class AsyncDFLClient:
             image_dim=self._image_dim,
             num_layers=num_layers,
             decomposed_params=decomposed_params,
+            client_train_time=train_time,
+            num_batch_steps=steps,
         )
         self._last_svd_time = t
+
+        calib = (self._svd_cfg or {}).get("calibration") or {}
+        ratio = (calib.get("svd_to_train_batch128_ratio", 0.0)
+                 if isinstance(calib, dict)
+                 else getattr(calib, "svd_to_train_batch128_ratio", 0.0))
         self.logger.info(
             f"SVD 分解时间估算 | model={self._model_name} | "
+            f"basis={'measured_ratio' if ratio else 'baseline_fallback'} | "
+            f"B/A={float(ratio):.4f} | C={train_time:.6f}s | steps={steps} | "
+            f"T_batch={train_time / steps:.6f}s | "
             f"level={self._compute_level} | f={self._device_frequency/1e9:.2f}GHz | "
             f"hetero={self._heterogeneity_factor:.4f} | T_svd={t:.6f}s",
             extra={"tag": "SVD时间"},

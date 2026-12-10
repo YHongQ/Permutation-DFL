@@ -1079,7 +1079,7 @@ class AsyncDFLSimulator:
 
         # SVD 方法: 在训练时间之后追加分解时间估计 (通信时间模拟保持不变).
         # TRAIN_FINISH 事件因此发生在 train_time + svd_time 之后, 采集点自动包含该开销.
-        svd_time = client.simulate_svd_time() if self._method == "svd" else 0.0
+        svd_time = client.simulate_svd_time(train_time) if self._method == "svd" else 0.0
         if svd_time > 0:
             client._last_svd_time = svd_time
             self._svd_time_samples.append((svd_time, train_time))

@@ -94,6 +94,39 @@ def test_layer_scales_respect_configured_bounds():
         assert float(scale.max()) <= 1.1 + 1e-6
 
 
+def test_preconditioner_must_be_rebound_after_model_replacement():
+    """An aggregated model has new Parameter objects and needs a fresh adapter."""
+    cfg = SAPOConfig(strength=0.08)
+    old_model = TinyMLP()
+    stale_preconditioner = build_shared_preconditioner(
+        old_model, "MLP", cfg, global_seed=31
+    )
+
+    # Simulate aggregation: a new Module is created, then receives merged weights.
+    aggregated_model = TinyMLP()
+    aggregated_model.load_state_dict(old_model.state_dict())
+    optimizer = torch.optim.SGD(
+        aggregated_model.parameters(), lr=0.03, momentum=0.9,
+        weight_decay=0.01,
+    )
+    x, y = torch.randn(8, 5), torch.randint(0, 3, (8,))
+    nn.CrossEntropyLoss()(aggregated_model(x), y).backward()
+
+    try:
+        stale_preconditioner.step(optimizer)
+    except RuntimeError as exc:
+        assert "not covered by its architecture adapter" in str(exc)
+    else:
+        raise AssertionError("stale SAPO mapping unexpectedly accepted new Parameters")
+
+    # Rebuilding against the replacement model restores complete coverage.
+    rebound_preconditioner = build_shared_preconditioner(
+        aggregated_model, "MLP", cfg, global_seed=31
+    )
+    rebound_preconditioner.step(optimizer)
+    assert rebound_preconditioner.missing_parameters(aggregated_model) == []
+
+
 class TinyLeNet(nn.Module):
     def __init__(self):
         super().__init__()

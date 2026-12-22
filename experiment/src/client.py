@@ -1780,9 +1780,15 @@ class AsyncDFLClient:
             self._optimizer = None
 
             self._model = agg_model
-            # 重建优化器绑定新模型参数
+            # SAPO 预条件器按 Parameter 对象 ID 建立映射。聚合会创建新模型，
+            # 因此必须在新模型替换旧模型后重新绑定，不能沿用旧 Parameter 的映射。
+            if self._sapo_enabled and self._sapo_cfg is not None:
+                self.set_sapo_config(self._sapo_cfg, enabled=True)
+
+            # 重建优化器绑定新模型参数，并保留客户端原有 weight_decay 设置。
             self._optimizer = torch.optim.SGD(
-                self._model.parameters(), lr=self._lr, momentum=self._momentum)
+                self._model.parameters(), lr=self._lr, momentum=self._momentum,
+                weight_decay=self._weight_decay)
             if self._device.type == "cuda":
                 torch.cuda.empty_cache()
 
@@ -1895,7 +1901,8 @@ class AsyncDFLClient:
         if state.get("optimizer") is not None:
             if self._optimizer is None:
                 self._optimizer = torch.optim.SGD(
-                    self._model.parameters(), lr=self._lr, momentum=self._momentum)
+                    self._model.parameters(), lr=self._lr, momentum=self._momentum,
+                    weight_decay=self._weight_decay)
             self._optimizer.load_state_dict(state["optimizer"])
         else:
             self._optimizer = None

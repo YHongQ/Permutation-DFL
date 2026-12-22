@@ -92,3 +92,49 @@ def test_layer_scales_respect_configured_bounds():
     for scale in pre.layer_scales.values():
         assert float(scale.min()) >= 0.9 - 1e-6
         assert float(scale.max()) <= 1.1 + 1e-6
+
+
+class TinyLeNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(1, 6, kernel_size=5)
+        self.conv2 = nn.Conv2d(6, 16, kernel_size=5)
+        self.fc1 = nn.Linear(16 * 5 * 5, 120)
+        self.fc2 = nn.Linear(120, 84)
+        self.fc3 = nn.Linear(84, 10)
+
+
+class TinyAlexCifarNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.features = nn.Sequential(
+            nn.Conv2d(3, 64, kernel_size=5, padding=2),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=3, stride=2, padding=1),
+            nn.LocalResponseNorm(4),
+            nn.Conv2d(64, 64, kernel_size=5, padding=2),
+            nn.ReLU(inplace=True),
+            nn.LocalResponseNorm(4),
+            nn.MaxPool2d(kernel_size=3, stride=2, padding=1),
+        )
+        self.classifier = nn.Sequential(
+            nn.Linear(4096, 384), nn.ReLU(inplace=True),
+            nn.Linear(384, 192), nn.ReLU(inplace=True),
+            nn.Linear(192, 10),
+        )
+
+
+def test_lenet_adapter_covers_all_trainable_parameters():
+    model = TinyLeNet()
+    pre = build_shared_preconditioner(
+        model, "LeNet", SAPOConfig(strength=0.08), global_seed=21
+    )
+    assert pre.missing_parameters(model) == []
+
+
+def test_alex_cifarnet_adapter_covers_all_trainable_parameters():
+    model = TinyAlexCifarNet()
+    pre = build_shared_preconditioner(
+        model, "AlexCifarNet", SAPOConfig(strength=0.08), global_seed=22
+    )
+    assert pre.missing_parameters(model) == []

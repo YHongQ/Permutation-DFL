@@ -196,6 +196,7 @@ G_lmapsto D_lG_lD_{l-1}.
 - 预条件器对模型前向和 `state_dict` 无改动，不新增通信 payload。
 - `experiment.shared_init: true` 现在会让所有客户端使用相同初始化 seed；默认 `false` 保留旧实验逐客户端不同 seed 的行为。
 - SAPO 启用时强制 `shared_init: true`，并拒绝与 DFedSAM/SAM 同时使用。
+- SAPO 主实验禁止同时开启 `analysis.align`（BFS 训练时置换对齐），避免把收益归因混淆；仅记录指标的 `channel_align` 可保留。
 - 断点配置指纹加入 `shared_init` 和 SAPO 参数。
 - 新增 SAPO 默认参数、CIFAR-10 样例配置和单元测试。
 - `run_experiment.py` 的 CLI 方法列表已补充 SAPO。

@@ -1,0 +1,20 @@
+# Controlled vanilla SGD baseline for the SAPO comparison.
+# Same initialization, data split, topology and training budget as the SAPO run.
+method:
+  name: "none"
+algorithm: "dfedavg"
+system:
+  dataset: "CIFAR10"
+  model: "AlexCifarNet"
+  num_client: 20
+  num_round: 500
+  non_iid_alpha: 0.5
+  i_seed: 42
+  topology_type: "exp"
+  record_train_finish_interval: 5
+client:
+  num_local_epoch: 5
+experiment:
+  shared_init: true
+sapo:
+  enabled: false

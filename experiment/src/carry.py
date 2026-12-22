@@ -331,6 +331,11 @@ class AsyncDFLSimulator:
                 )
             if self._algorithm == "dfedsam":
                 raise ValueError("SAPO v1 暂不支持与 DFedSAM/SAM 组合。")
+            if bool(self.config.get("analysis", {}).get("align", False)):
+                raise ValueError(
+                    "SAPO 主实验不能同时开启 analysis.align (BFS 训练时置换对齐)，"
+                    "否则无法单独归因于优化器干预；channel_align 等只记录指标的分析可保留。"
+                )
             sapo_config = SAPOConfig.from_dict(self._sapo_cfg)
             sapo_out = os.path.join(self.result_dir, "config_sapo.yaml")
             sapo_config.save_yaml(sapo_out)

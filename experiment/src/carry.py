@@ -590,13 +590,11 @@ class AsyncDFLSimulator:
         # 传输等级 = 链路等级 (统一使用 client_level_ratio 分配)
         trans_levels = self._client_levels
 
-        sapo_shared_init = (
-            self._sapo_enabled
-            and bool(self.config.get("experiment", {}).get("shared_init", False))
-        )
+        # experiment.shared_init 是全局对照实验开关：true 时每个节点从
+        # 同一个初始化模型出发；默认 false 保持历史 client-specific 初始化行为。
+        shared_init = bool(self.config.get("experiment", {}).get("shared_init", False))
         for i in range(self.n):
-            # SAPO 主实验使用相同初始权重；其他方法保留历史 client-specific seed。
-            init_seed = (self.seed + 1000 if sapo_shared_init
+            init_seed = (self.seed + 1000 if shared_init
                          else self.seed + i + 1000)
             client = AsyncDFLClient(
                 client_id=i, model_name=self.config["system"]["model"],

@@ -18,7 +18,7 @@ import yaml
 #           参数见 config/config_tna.yaml; 内部实现模块为 src/fedpfn/ (FedPFN 命名)
 # 扩展新方法: 在下方 UNIMPLEMENTED_METHOD_DOCS 之外的名字, 需新增
 #            config/config_<name>.yaml + 在 resolve_method 中补充自动设置分支.
-VALID_METHOD_NAMES = ("none", "pan", "subset", "dimat", "tna")
+VALID_METHOD_NAMES = ("none", "pan", "subset", "dimat", "tna", "sapo")
 
 # 已注册但尚未实现的方法 -> 实现文档路径提示 (启动时抛 NotImplementedError,
 # 避免静默退化为无增强的基线, 参见 resolve_method).
@@ -112,10 +112,12 @@ def resolve_method(config: dict) -> str:
     subset_cfg = config.get("subset_construct", {}) or {}
     dimat_cfg_node = config.get("dimat", {}) or {}
     tna_cfg_node = config.get("tna", {}) or {}
+    sapo_cfg_node = config.get("sapo", {}) or {}
     pan_enabled = _get_bool(pan_cfg, "enabled", False)
     subset_enabled = _get_bool(subset_cfg, "enabled", False)
     dimat_enabled = _get_bool(dimat_cfg_node, "enabled", False)
     tna_enabled = _get_bool(tna_cfg_node, "enabled", False)
+    sapo_enabled = _get_bool(sapo_cfg_node, "enabled", False)
 
     if explicit_name not in VALID_METHOD_NAMES:
         raise ValueError(
@@ -124,7 +126,8 @@ def resolve_method(config: dict) -> str:
             f"  - pan   : PAN 位置感知神经元 (参数见 config/config_pan.yaml)\n"
             f"  - subset: 子集构造 (参数见 config/config_subset.yaml)\n"
             f"  - dimat : DIMAT 去中心化迭代合并-训练 (参数见 config/config_dimat.yaml)\n"
-            f"  - tna   : TNA-PFN 训练时神经元对齐+固定神经元锚点 (参数见 config/config_tna.yaml)"
+            f"  - tna   : TNA-PFN 训练时神经元对齐+固定神经元锚点 (参数见 config/config_tna.yaml)\n"
+            f"  - sapo  : 共享非对称预条件优化 (参数见 config/config_sapo.yaml)"
         )
 
     # 预留方法 (已注册未实现): 明确报错, 避免静默退化为无增强基线.
@@ -141,7 +144,8 @@ def resolve_method(config: dict) -> str:
         legacy_on = [name for name, on in (("pan", pan_enabled),
                                            ("subset", subset_enabled),
                                            ("dimat", dimat_enabled),
-                                           ("tna", tna_enabled)) if on]
+                                           ("tna", tna_enabled),
+                                           ("sapo", sapo_enabled)) if on]
         if len(legacy_on) > 1:
             raise ValueError(
                 f"多种增强方法同时被开启 ({', '.join(legacy_on)}), 方法层互斥.\n"
@@ -155,7 +159,8 @@ def resolve_method(config: dict) -> str:
         name = explicit_name
         # method.name 优先级最高, 冲突时覆盖旧开关并告警
         legacy_conflicts = {"pan": pan_enabled, "subset": subset_enabled,
-                            "dimat": dimat_enabled, "tna": tna_enabled}
+                            "dimat": dimat_enabled, "tna": tna_enabled,
+                            "sapo": sapo_enabled}
         for other, on in legacy_conflicts.items():
             if on and other != name:
                 warnings.warn(
@@ -168,6 +173,7 @@ def resolve_method(config: dict) -> str:
     config.setdefault("subset_construct", {})["enabled"] = (name == "subset")
     config.setdefault("dimat", {})["enabled"] = (name == "dimat")
     config.setdefault("tna", {})["enabled"] = (name == "tna")
+    config.setdefault("sapo", {})["enabled"] = (name == "sapo")
 
     if name == "pan":
         from src.pan import PANConfig, load_default_pan_config, resolve_pan_model_name
@@ -253,5 +259,24 @@ def resolve_method(config: dict) -> str:
                 {**fedpfn_config.to_dict(), **user_params})
             config["tna"]["overrides"] = user_params
         config["tna"]["params"] = fedpfn_config.to_dict()
+
+    if name == "sapo":
+        from src.sapo import SAPOConfig, load_default_sapo_config
+
+        algorithm = str(config.get("algorithm", "dfedavg")).strip().lower()
+        if algorithm == "dfedsam":
+            raise ValueError(
+                'method.name="sapo" 当前版本暂不与 DFedSAM/SAM 组合；'
+                "请先使用 dfedavg、dsgd 或 dspodfl。"
+            )
+        sapo_config = load_default_sapo_config()
+        overridable = ("strength", "scale_min", "scale_max", "seed_offset")
+        user_params = {k: v for k, v in config.get("sapo", {}).items()
+                       if k in overridable}
+        if user_params:
+            sapo_config = SAPOConfig.from_dict(
+                {**sapo_config.to_dict(), **user_params})
+            config["sapo"]["overrides"] = user_params
+        config["sapo"]["params"] = sapo_config.to_dict()
 
     return name

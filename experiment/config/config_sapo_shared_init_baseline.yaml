@@ -1,0 +1,24 @@
+# Controlled vanilla DFL baseline for SAPO comparison.
+# Uses the same shared initial model as SAPO, but leaves the optimizer unchanged.
+method:
+  name: "none"
+pan:
+  enabled: false
+subset_construct:
+  enabled: false
+dimat:
+  enabled: false
+tna:
+  enabled: false
+sapo:
+  enabled: false
+algorithm: "dfedavg"
+system:
+  dataset: "CIFAR10"
+  model: "AlexCifarNet"
+  num_client: 20
+  num_round: 500
+  non_iid_alpha: 0.3
+  i_seed: 42
+experiment:
+  shared_init: true

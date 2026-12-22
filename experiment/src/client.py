@@ -29,6 +29,7 @@ from src.time_estimator import (
 )
 from src.utils import Set_ClientName, assign_dataset
 from src.fedpfn import apply_gradient_mask
+from src.sapo import SAPOConfig, build_shared_preconditioner
 from typing import List, Optional, Tuple
 from src.logger import get_null_logger
 
@@ -80,6 +81,13 @@ class AsyncDFLClient:
         self._current_sim_time = 0.0      # 由模拟器在 TRAIN_START 前同步
         self._fedpfn_base_mask = None
         self._fedpfn_active_mask_for_batch = None
+
+        # SAPO: 共享非对称神经元预条件优化 (不改前向、不冻结参数)
+        sapo_node = config.get("sapo") or {}
+        self._sapo_enabled = bool(sapo_node.get("enabled", False))
+        self._sapo_cfg: Optional[dict] = (
+            sapo_node.get("params") if self._sapo_enabled else None)
+        self._sapo_preconditioner = None  # 绑定当前模型参数; 生命周期与客户端模型一致
 
         # 独立 init_seed（DFL 标准设定: 各客户端初始权重不同）
         if init_seed is not None:
@@ -258,6 +266,10 @@ class AsyncDFLClient:
         # TNA-PFN (FedPFN): 启用时构建 MaskScheduler (掩码版本由虚拟时间驱动)
         if self._fedpfn_enabled and self._fedpfn_cfg is not None:
             self.set_fedpfn_config(self._fedpfn_cfg, enabled=True)
+
+        # SAPO: 在 optimizer 创建之前绑定确定性共享预条件器
+        if self._sapo_enabled and self._sapo_cfg is not None:
+            self.set_sapo_config(self._sapo_cfg, enabled=True)
 
     # ---------- 数据加载 ----------
     def load_trainset(self, trainset):
@@ -574,6 +586,41 @@ class AsyncDFLClient:
             active = mask_dict
         self._fedpfn_active_mask_for_batch = active
         return active
+
+    def set_sapo_config(self, sapo_cfg: dict, enabled: bool):
+        """构建客户端共享的 SAPO 预条件器。
+
+        所有 peer 使用相同 global seed、模型结构、参数层 key 和 SAPO 配置，
+        因此对应神经元坐标上的缩放系数完全一致。预条件器不进入 state_dict，
+        不改变模型通信负载。
+        """
+        self._sapo_enabled = bool(enabled)
+        self._sapo_cfg = sapo_cfg if enabled else None
+        self._sapo_preconditioner = None
+        if not enabled:
+            return
+
+        cfg = SAPOConfig.from_dict(self._sapo_cfg)
+        self._sapo_preconditioner = build_shared_preconditioner(
+            model=self._model,
+            model_name=self._model_name,
+            config=cfg,
+            global_seed=self._i_seed,
+        )
+        self.logger.info(
+            f"SAPO 已启用 | strength={cfg.strength:.4f} | "
+            f"scale=[{cfg.scale_min:.3f},{cfg.scale_max:.3f}] | "
+            f"{self._sapo_preconditioner.summary()} | "
+            f"forward/state_dict/通信负载不变",
+            extra={"tag": "SAPO配置"},
+        )
+
+    def _optimizer_step(self):
+        """统一执行普通优化器更新; SAPO 只替换本地 optimizer step。"""
+        if self._sapo_preconditioner is not None:
+            self._sapo_preconditioner.step(self._optimizer)
+        else:
+            self._optimizer.step()
 
     def set_dimat_config(self, dimat_cfg: dict, enabled: bool):
         """设置 DIMAT 配置 (可选, 由 config 的 dimat 段自动注入, carry 亦可显式调用).
@@ -1351,7 +1398,7 @@ class AsyncDFLClient:
                         loss.backward()
                         if active_mask is not None:
                             apply_gradient_mask(self._model, active_mask)
-                        self._optimizer.step()
+                        self._optimizer_step()
         else:
             # 全量训练 (t=0 或 t>=T, 原逻辑)
             self._current_train_indices = None
@@ -1381,7 +1428,7 @@ class AsyncDFLClient:
                         loss.backward()
                         if active_mask is not None:
                             apply_gradient_mask(self._model, active_mask)
-                        self._optimizer.step()
+                        self._optimizer_step()
 
         avg = float(np.mean(epoch_losses)) if epoch_losses else 0.0
         self._round_loss.append(avg)
@@ -1733,9 +1780,15 @@ class AsyncDFLClient:
             self._optimizer = None
 
             self._model = agg_model
-            # 重建优化器绑定新模型参数
+            # SAPO 预条件器按 Parameter 对象 ID 建立映射。聚合会创建新模型，
+            # 因此必须在新模型替换旧模型后重新绑定，不能沿用旧 Parameter 的映射。
+            if self._sapo_enabled and self._sapo_cfg is not None:
+                self.set_sapo_config(self._sapo_cfg, enabled=True)
+
+            # 重建优化器绑定新模型参数，并保留客户端原有 weight_decay 设置。
             self._optimizer = torch.optim.SGD(
-                self._model.parameters(), lr=self._lr, momentum=self._momentum)
+                self._model.parameters(), lr=self._lr, momentum=self._momentum,
+                weight_decay=self._weight_decay)
             if self._device.type == "cuda":
                 torch.cuda.empty_cache()
 
@@ -1848,7 +1901,8 @@ class AsyncDFLClient:
         if state.get("optimizer") is not None:
             if self._optimizer is None:
                 self._optimizer = torch.optim.SGD(
-                    self._model.parameters(), lr=self._lr, momentum=self._momentum)
+                    self._model.parameters(), lr=self._lr, momentum=self._momentum,
+                    weight_decay=self._weight_decay)
             self._optimizer.load_state_dict(state["optimizer"])
         else:
             self._optimizer = None

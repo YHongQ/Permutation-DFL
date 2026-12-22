@@ -317,6 +317,35 @@ class AsyncDFLSimulator:
                     extra={"tag": "算法选择"},
                 )
 
+        # SAPO 共享非对称预条件优化。只允许在共享初始化实验中运行，
+        # 以隔离优化器干预与初始排列差异；当前首版不与 DFedSAM 叠加。
+        self._sapo_enabled = bool(self.config.get("sapo", {}).get("enabled", False))
+        self._sapo_cfg = (self.config.get("sapo", {}).get("params")
+                          if self._sapo_enabled else None)
+        if self._sapo_enabled and self._sapo_cfg is not None:
+            from src.sapo import SAPOConfig
+            if not bool(self.config.get("experiment", {}).get("shared_init", False)):
+                raise ValueError(
+                    'method.name="sapo" 要求 experiment.shared_init: true，'
+                    '以控制客户端的初始参数排列。'
+                )
+            if self._algorithm == "dfedsam":
+                raise ValueError("SAPO v1 暂不支持与 DFedSAM/SAM 组合。")
+            if bool(self.config.get("analysis", {}).get("align", False)):
+                raise ValueError(
+                    "SAPO 主实验不能同时开启 analysis.align (BFS 训练时置换对齐)，"
+                    "否则无法单独归因于优化器干预；channel_align 等只记录指标的分析可保留。"
+                )
+            sapo_config = SAPOConfig.from_dict(self._sapo_cfg)
+            sapo_out = os.path.join(self.result_dir, "config_sapo.yaml")
+            sapo_config.save_yaml(sapo_out)
+            self.carry_logger.info(
+                f"SAPO 已启用 | strength={sapo_config.strength} | "
+                f"scale=[{sapo_config.scale_min},{sapo_config.scale_max}] | "
+                f"shared_init=true | 配置已输出到 {sapo_out}",
+                extra={"tag": "算法选择"},
+            )
+
         # TNA-PFN (FedPFN) 训练时神经元对齐 + 固定神经元锚点 (可选, 与 PAN/子集/DIMAT 互斥)
         # 细节参数由 config/config_tna.yaml 自动导入 (见 resolve_method),
         # 此处只负责输出摘要并把配置随结果导出
@@ -566,8 +595,12 @@ class AsyncDFLSimulator:
         # 传输等级 = 链路等级 (统一使用 client_level_ratio 分配)
         trans_levels = self._client_levels
 
+        # experiment.shared_init 是全局对照实验开关：true 时每个节点从
+        # 同一个初始化模型出发；默认 false 保持历史 client-specific 初始化行为。
+        shared_init = bool(self.config.get("experiment", {}).get("shared_init", False))
         for i in range(self.n):
-            init_seed = self.seed + i + 1000
+            init_seed = (self.seed + 1000 if shared_init
+                         else self.seed + i + 1000)
             client = AsyncDFLClient(
                 client_id=i, model_name=self.config["system"]["model"],
                 dataset_name=self.config["system"]["dataset"],
@@ -616,6 +649,8 @@ class AsyncDFLSimulator:
             # 此处调用不重建模型, 仅用于校验与日志)
             if self._tna_enabled and self._tna_cfg is not None:
                 client.set_fedpfn_config(self._tna_cfg, enabled=True)
+
+            # SAPO 预条件器已在 AsyncDFLClient 构造时绑定，避免在此重复创建。
 
             if not self.test_mode:
                 name = Set_ClientName(i)
@@ -834,6 +869,8 @@ class AsyncDFLSimulator:
             "num_client": sys_cfg.get("num_client"),
             "num_round": sys_cfg.get("num_round"),
             "seed": self.seed,
+            "shared_init": bool(self.config.get("experiment", {}).get("shared_init", False)),
+            "sapo": self.config.get("sapo", {}).get("params") if self._sapo_enabled else None,
         }
 
     def _validate_fingerprint(self, saved: dict):

@@ -1,0 +1,19 @@
+# Starter experiment for SAPO on the repository's asynchronous DFL.
+# Run from experiment/: python run_experiment.py --config config/config_sapo_cifar10.yaml
+method:
+  name: "sapo"
+algorithm: "dfedavg"
+system:
+  dataset: "CIFAR10"
+  model: "AlexCifarNet"
+  num_client: 20
+  num_round: 500
+  non_iid_alpha: 0.3
+  i_seed: 42
+experiment:
+  shared_init: true
+sapo:
+  strength: 0.08
+  scale_min: 0.80
+  scale_max: 1.25
+  seed_offset: 20261222

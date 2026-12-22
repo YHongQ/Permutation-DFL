@@ -1,0 +1,9 @@
+# SAPO: Shared Asymmetric Preconditioned Optimization.
+# All peers derive the same layer scales from system.i_seed + seed_offset.
+# strength=0 is the exact identity-preconditioner ablation.
+strength: 0.08
+scale_min: 0.80
+scale_max: 1.25
+seed_offset: 20261222
+log:
+  verbose: true

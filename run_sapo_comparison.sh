@@ -31,8 +31,14 @@ elif command -v conda >/dev/null 2>&1; then
     CONDA_SH="${CONDA_BASE}/etc/profile.d/conda.sh"
 elif [[ -f "${HOME}/miniconda3/etc/profile.d/conda.sh" ]]; then
     CONDA_SH="${HOME}/miniconda3/etc/profile.d/conda.sh"
+elif [[ -f "${HOME}/miniforge3/etc/profile.d/conda.sh" ]]; then
+    CONDA_SH="${HOME}/miniforge3/etc/profile.d/conda.sh"
+elif [[ -f "${HOME}/mambaforge/etc/profile.d/conda.sh" ]]; then
+    CONDA_SH="${HOME}/mambaforge/etc/profile.d/conda.sh"
 elif [[ -f "${HOME}/anaconda3/etc/profile.d/conda.sh" ]]; then
     CONDA_SH="${HOME}/anaconda3/etc/profile.d/conda.sh"
+elif [[ -f "/opt/conda/etc/profile.d/conda.sh" ]]; then
+    CONDA_SH="/opt/conda/etc/profile.d/conda.sh"
 else
     echo "[ERROR] Cannot locate conda.sh. Set CONDA_BASE to your Conda installation."
     exit 127

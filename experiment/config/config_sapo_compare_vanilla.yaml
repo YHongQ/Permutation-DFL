@@ -2,6 +2,16 @@
 # Same initialization, data split, topology and training budget as the SAPO run.
 method:
   name: "none"
+pan:
+  enabled: false
+subset_construct:
+  enabled: false
+dimat:
+  enabled: false
+tna:
+  enabled: false
+sapo:
+  enabled: false
 algorithm: "dfedavg"
 system:
   dataset: "CIFAR10"

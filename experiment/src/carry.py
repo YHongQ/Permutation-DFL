@@ -647,9 +647,7 @@ class AsyncDFLSimulator:
             if self._tna_enabled and self._tna_cfg is not None:
                 client.set_fedpfn_config(self._tna_cfg, enabled=True)
 
-            # SAPO: 每个客户端使用相同配置、层 key 与共享初始化种子
-            if self._sapo_enabled and self._sapo_cfg is not None:
-                client.set_sapo_config(self._sapo_cfg, enabled=True)
+            # SAPO 预条件器已在 AsyncDFLClient 构造时绑定，避免在此重复创建。
 
             if not self.test_mode:
                 name = Set_ClientName(i)

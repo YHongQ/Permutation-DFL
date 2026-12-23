@@ -49,14 +49,16 @@ BARRIER_PAIRS: List[Tuple[int, int]] = [
 
 # --- ② 线性插值点数 (均匀分布在 [0, 1]) ---
 # alpha_steps=7 → [0.0, 0.16667, 0.33333, 0.5, 0.66667, 0.83333, 1.0]
-BARRIER_ALPHA_STEPS = 15
+# 注: 下列三个 DFL_BARRIER_* 环境变量仅为无 GPU 的快速 smoke 提供测试口径覆盖,
+# 默认数值与正式实验完全一致; 配置文件语义不变 (仍只有 true/false 开关).
+BARRIER_ALPHA_STEPS = int(os.environ.get("DFL_BARRIER_ALPHA_STEPS", "15"))
 
 # --- ③ 壁垒计算时的 batch size ---
 BARRIER_BATCH_SIZE = 10000
 
 # --- ④ 壁垒采集间隔 (仿真秒) ---
 # 每隔此间隔计算一次 (并非每个时刻都计算)
-BARRIER_INTERVAL = 5
+BARRIER_INTERVAL = float(os.environ.get("DFL_BARRIER_INTERVAL", "5"))
 
 # --- ⑤ 壁垒计算使用的 GPU (独立于训练设备) ---
 # 在无 CUDA 环境下自动回退到 cpu
@@ -65,7 +67,7 @@ BARRIER_DEVICE = "cuda:1"
 # --- ⑥ 测试样本数限制 (用于加速评估) ---
 # >0: 仅取测试集前 N 个样本评估 (冒烟测试建议设为 1)
 # 0:  使用完整测试集评估 (实际实验使用)
-BARRIER_MAX_TEST_SAMPLES = 10000
+BARRIER_MAX_TEST_SAMPLES = int(os.environ.get("DFL_BARRIER_MAX_TEST_SAMPLES", "10000"))
 
 # --- ⑦ 壁垒采集截止时间 (仿真秒) ---
 # 模拟时间达到此值后, 所有客户端不再收集准确率壁垒

@@ -18,9 +18,18 @@ import yaml
 #           参数见 config/config_tna.yaml; 内部实现模块为 src/fedpfn/ (FedPFN 命名)
 # "svd"   : 30% 截断 SVD 低秩分解, 传输 U/S/V 因子并在聚合端还原;
 #           参数见 config/config_svd.yaml; 内部实现模块为 src/svd/
+# "prunegrow": 阶梯扩张 DFL — 共享嵌套通道组掩码 + 数据量决定起点 +
+#           本地损失平台触发扩张 + 邻居继承/同层随机补参;
+#           参数见 config/config_prunegrow.yaml; 仅支持 algorithm=dfedavg;
+#           内部实现模块为 src/prunegrow/
+# "dgsr"  : 聚合后重置敏感神经元 — 一批本地样本前向比较激活变化, 变化大的
+#           按预算重新初始化; 超参只有比例/持续轮数/衰减曲线等 5 项, 不指定层;
+#           参数见 config/config_dgsr.yaml; 仅支持 algorithm=dfedavg;
+#           内部实现模块为 src/dgsr/; 模拟时间保持现状.
 # 扩展新方法: 在下方 UNIMPLEMENTED_METHOD_DOCS 之外的名字, 需新增
 #            config/config_<name>.yaml + 在 resolve_method 中补充自动设置分支.
-VALID_METHOD_NAMES = ("none", "pan", "subset", "dimat", "tna", "svd")
+VALID_METHOD_NAMES = ("none", "pan", "subset", "dimat", "tna", "svd",
+                      "prunegrow", "dgsr")
 
 # 已注册但尚未实现的方法 -> 实现文档路径提示 (启动时抛 NotImplementedError,
 # 避免静默退化为无增强的基线, 参见 resolve_method).
@@ -115,11 +124,15 @@ def resolve_method(config: dict) -> str:
     dimat_cfg_node = config.get("dimat", {}) or {}
     tna_cfg_node = config.get("tna", {}) or {}
     svd_cfg_node = config.get("svd", {}) or {}
+    prunegrow_cfg_node = config.get("prunegrow", {}) or {}
+    dgsr_cfg_node = config.get("dgsr", {}) or {}
     pan_enabled = _get_bool(pan_cfg, "enabled", False)
     subset_enabled = _get_bool(subset_cfg, "enabled", False)
     dimat_enabled = _get_bool(dimat_cfg_node, "enabled", False)
     tna_enabled = _get_bool(tna_cfg_node, "enabled", False)
     svd_enabled = _get_bool(svd_cfg_node, "enabled", False)
+    prunegrow_enabled = _get_bool(prunegrow_cfg_node, "enabled", False)
+    dgsr_enabled = _get_bool(dgsr_cfg_node, "enabled", False)
 
     if explicit_name not in VALID_METHOD_NAMES:
         raise ValueError(
@@ -129,7 +142,11 @@ def resolve_method(config: dict) -> str:
             f"  - subset: 子集构造 (参数见 config/config_subset.yaml)\n"
             f"  - dimat : DIMAT 去中心化迭代合并-训练 (参数见 config/config_dimat.yaml)\n"
             f"  - tna   : TNA-PFN 训练时神经元对齐+固定神经元锚点 (参数见 config/config_tna.yaml)\n"
-            f"  - svd   : 30% 截断 SVD 低秩分解 (参数见 config/config_svd.yaml)"
+            f"  - svd   : 30% 截断 SVD 低秩分解 (参数见 config/config_svd.yaml)\n"
+            f"  - prunegrow: 阶梯扩张 DFL (参数见 config/config_prunegrow.yaml, "
+            f"仅支持 dfedavg)\n"
+            f"  - dgsr   : 偏差引导的种子化重置 (参数见 config/config_dgsr.yaml, "
+            f"仅支持 dfedavg)"
         )
 
     # 预留方法 (已注册未实现): 明确报错, 避免静默退化为无增强基线.
@@ -147,7 +164,9 @@ def resolve_method(config: dict) -> str:
                                            ("subset", subset_enabled),
                                            ("dimat", dimat_enabled),
                                            ("tna", tna_enabled),
-                                           ("svd", svd_enabled)) if on]
+                                           ("svd", svd_enabled),
+                                           ("prunegrow", prunegrow_enabled),
+                                           ("dgsr", dgsr_enabled)) if on]
         if len(legacy_on) > 1:
             raise ValueError(
                 f"多种增强方法同时被开启 ({', '.join(legacy_on)}), 方法层互斥.\n"
@@ -162,7 +181,8 @@ def resolve_method(config: dict) -> str:
         # method.name 优先级最高, 冲突时覆盖旧开关并告警
         legacy_conflicts = {"pan": pan_enabled, "subset": subset_enabled,
                             "dimat": dimat_enabled, "tna": tna_enabled,
-                            "svd": svd_enabled}
+                            "svd": svd_enabled, "prunegrow": prunegrow_enabled,
+                            "dgsr": dgsr_enabled}
         for other, on in legacy_conflicts.items():
             if on and other != name:
                 warnings.warn(
@@ -176,6 +196,8 @@ def resolve_method(config: dict) -> str:
     config.setdefault("dimat", {})["enabled"] = (name == "dimat")
     config.setdefault("tna", {})["enabled"] = (name == "tna")
     config.setdefault("svd", {})["enabled"] = (name == "svd")
+    config.setdefault("prunegrow", {})["enabled"] = (name == "prunegrow")
+    config.setdefault("dgsr", {})["enabled"] = (name == "dgsr")
 
     if name == "pan":
         from src.pan import PANConfig, load_default_pan_config, resolve_pan_model_name
@@ -292,5 +314,52 @@ def resolve_method(config: dict) -> str:
                 system.get("dataset"), system.get("model"))
         params["calibration"] = calibration
         config["svd"]["params"] = params
+
+    if name == "prunegrow":
+        from src.prunegrow import PruneGrowConfig, load_default_prunegrow_config
+
+        # 阶梯扩张作用在 DFedAvg 的切片聚合与梯度掩码上, 首版只兼容 dfedavg.
+        algorithm = str(config.get("algorithm", "dfedavg")).strip().lower()
+        if algorithm != "dfedavg":
+            raise ValueError(
+                f"method.name=\"prunegrow\" 仅支持 algorithm=\"dfedavg\", "
+                f"实际 algorithm={algorithm!r}.\n"
+                f"  PruneGrow 替换的是 DFedAvg 的聚合算子与本地梯度掩码, "
+                f"与 dsgd/dspodfl/dfedsam 的更新语义不兼容.")
+
+        prunegrow_config = load_default_prunegrow_config()
+        overridable = ("alpha_min", "alpha_max", "L", "g", "order_seed_offset",
+                       "n_lo", "n_hi", "beta", "W_0", "eps_p", "epsilon",
+                       "D_min", "D_max", "c_min", "tau_min", "gamma_0", "T_ramp")
+        node = config.get("prunegrow", {}) or {}
+        user_params = {k: v for k, v in node.items() if k in overridable}
+        if user_params:
+            prunegrow_config = PruneGrowConfig.from_dict(
+                {**prunegrow_config.to_dict(), **user_params})
+            config["prunegrow"]["overrides"] = user_params
+        config["prunegrow"]["params"] = prunegrow_config.to_dict()
+
+    if name == "dgsr":
+        from src.dgsr import DGSRConfig, load_default_dgsr_config
+
+        # DGSR 的聚合后诊断/重置挂在 DFedAvg 聚合之后, 首版仅兼容 dfedavg.
+        algorithm = str(config.get("algorithm", "dfedavg")).strip().lower()
+        if algorithm != "dfedavg":
+            raise ValueError(
+                f"method.name=\"dgsr\" 仅支持 algorithm=\"dfedavg\", "
+                f"实际 algorithm={algorithm!r}.\n"
+                f"  DGSR 在 DFedAvg 聚合之后执行前向诊断与分支重置, "
+                f"与 dsgd/dspodfl/dfedsam 的更新语义不兼容.")
+
+        dgsr_config = load_default_dgsr_config()
+        overridable = ("r_sub", "reset_ratio_max", "decay_power",
+                       "probe_size", "sensitive_threshold")
+        node = config.get("dgsr", {}) or {}
+        user_params = {k: v for k, v in node.items() if k in overridable}
+        if user_params:
+            dgsr_config = DGSRConfig.from_dict(
+                {**dgsr_config.to_dict(), **user_params})
+            config["dgsr"]["overrides"] = user_params
+        config["dgsr"]["params"] = dgsr_config.to_dict()
 
     return name

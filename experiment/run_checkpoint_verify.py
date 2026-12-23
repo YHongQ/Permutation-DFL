@@ -26,7 +26,7 @@ import subprocess
 
 EXPERIMENT_DIR = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable  # 当前解释器 (Py310)
-CONFIG = os.path.join("config", "config_checkpoint_verify.yaml")
+CONFIG = os.path.join("config_test", "config_checkpoint_verify.yaml")
 RESULT_DIR = os.path.join(EXPERIMENT_DIR, "results", "checkpoint_verify")
 CKPT_DIR = os.path.join(RESULT_DIR, "checkpoint")
 

@@ -1,0 +1,29 @@
+# DGSR 快速验证配置（仅用于 smoke，不属于正式实验配置）
+system:
+  device: "cpu"
+  num_client: 4
+  num_round: 4
+  sim_time_limit: 0
+  non_iid_alpha: 0.3
+
+# 仅测试提速: 1 个本地 epoch 使 CPU 上每轮仿真耗时从 ~69s 降到 ~14s
+client:
+  num_local_epoch: 1
+
+method:
+  name: "dgsr"
+
+algorithm: "dfedavg"
+
+# 仅测试提速: 小探针、短重置持续期、宽松敏感阈值，确保 smoke 中触发重置
+dgsr:
+  r_sub: 4
+  reset_ratio_max: 0.2
+  decay_power: 2.0
+  probe_size: 32
+  sensitive_threshold: 0.02
+
+# 关闭事件队列日志落盘（客户端日志保留，用于检查 DGSR 逐层/预算输出）
+logging:
+  client_log: true
+  event_queue_log: false

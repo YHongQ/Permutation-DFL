@@ -5,6 +5,7 @@ experiment/results/
 experiment/results_ab/
 experiment/logs/
 *.log
+nohup.out
 # --- 数据与缓存 ---
 experiment/data/
 experiment/cache/

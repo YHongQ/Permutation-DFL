@@ -47,11 +47,11 @@ system:
   model: "AlexCifarNet"             # 模型名称 (见上方配套表)
   i_seed: 1114                      # 全局随机种子
   num_round: 80000                    # 每客户端最少要完成的通信轮数 (快设备会跑更多轮, 直至最慢设备达到此值)
-  deadline_hours: 2000               # 仿真截止时限 (真实运行小时数), 超过则强制停止并保存结果; 0=不限
+  deadline_hours: 24               # 仿真截止时限 (真实运行小时数), 超过则强制停止并保存结果; 0=不限
   sim_time_limit: 0                # 仿真时间上限 (虚拟秒), 事件时间超过则停止并保存结果; 0=不限 (由 num_round 主导)
   res_root: "results"               # 结果保存根目录
   connected_matrix_density: 0.3     # 拓扑连接密度 (0-1, 仅 random/spectral_gap)
-  record_train_finish_interval: 5    # 每 N 次 TRAIN_FINISH 触发一次指标采集 (1=每次都采集)
+  record_train_finish_interval: 3    # 每 N 次 TRAIN_FINISH 触发一次指标采集 (1=每次都采集)
   device: "cuda:1"                     # 计算设备 (全局唯一): cpu/cuda/cuda:0
   data_dir: "/mnt/76652fe4-e481-41e2-a4c7-e4afb401c0d0/yanhongqiang/Code11/data"               # 数据根目录 (相对路径相对 experiment 目录解析; 服务器可改为绝对路径如 /home/user/data)
   preload_data: true                  # TinyImageNet 内存常驻: 启动时一次性解码全部图像驻留内存 (~1.35GB, ~9s),
@@ -110,7 +110,7 @@ client:
 # 清理策略: 训练正常结束自动删除断点文件; 异常中断 (KeyboardInterrupt/进程被杀) 保留,
 # 可通过 --result-dir <输出目录> --resume 恢复续跑 (缓存式效果).
 checkpoint:
-  enabled: true                    # 是否启用断点保存
+  enabled: false                    # 是否启用断点保存
   interval_seconds: 100            # 周期性保存的固定墙钟间隔 (秒); 0=关闭周期保存
   keep_generations: 2             # 保留最近几代检查点 (超出窗口的最旧代整体回收)
   async_write: false              # 断点异步写 (后台线程序列化, 降低主循环阻塞)
@@ -159,7 +159,7 @@ analysis:
 # --- 方法层选择 (增强方法互斥开关, 本文件仅保留此一项方法层配置) ---
 # 与上面的 algorithm (聚合/训练策略) 是两个正交的层次:
 #   algorithm  = 怎么聚合与更新 (dfedavg / dfedsam / dspodfl / dsgd)
-#   method     = 用哪种增强手段 (none / pan / subset / dimat / tna / svd)
+#   method     = 用哪种增强手段 (none / pan / subset / dimat / tna / svd / prunegrow / dgsr)
 # 可选值 (name 字段, 大小写不敏感):
 #   "none"  : 不使用增强方法 (默认生效)
 #   "pan"   : PAN 位置感知神经元 — 自动切换为带位置编码的模型变体,
@@ -177,6 +177,17 @@ analysis:
 #             传输分解因子, 聚合端对因子加权平均后还原权重; 分解耗时按设备异构
 #             与高斯采样计入仿真时间, 传输时间模拟保持不变; 参数见 config/config_svd.yaml
 #             与四种 algorithm 均可组合 (dspodfl 走还原权重后的原有 gossip 路径)
+#   "prunegrow": 阶梯扩张 DFL — 共享嵌套通道组掩码 + 数据量决定起点 +
+#             本地损失平台触发扩张 + 新分支从邻居继承/同层随机补齐; 聚合对等级
+#             交集切片按坐标归一化。参数见 config/config_prunegrow.yaml;
+#             首版仅支持 algorithm: "dfedavg"; 模拟时间保持现状, 不做激活缩放.
+#   "dgsr"  : 聚合后重置敏感神经元 — 每次 DFedAvg 聚合后取本地一批样本做
+#             一次前向, 比较聚合前后各神经元的激活变化, 变化大的按预算
+#             重新初始化(种子=共享基准种子+本客户端通信轮次+层号+神经元号).
+#             超参只有 r_sub(重置持续轮数)、reset_ratio_max(初始比例上限0-1)、
+#             decay_power(衰减曲线)、probe_size、sensitive_threshold;
+#             每客户端按邻居分布偏差调整初始比例, 前期降得快、后期降得慢.
+#             不指定重置哪一层, 由前向结果决定; 仅支持 dfedavg; 模拟时间不变.
 # 解析规则 (详见 src/config_loader.py::resolve_method):
 #   1) method.name 取值合法即生效; dimat/tna 为已完整实现的方法, 直接加载其
 #      细节参数 (config/config_dimat.yaml / config/config_tna.yaml) 并生效;
@@ -193,6 +204,8 @@ method:
   # name: "dimat"
   # name: "tna"
   # name: "svd"
+  # name: "prunegrow"
+  # name: "dgsr"
 
 # --- 算法选择 ---
 # 通过修改 algorithm 字段即可切换不同算法:

@@ -1,0 +1,17 @@
+# PruneGrow 快速验证配置（仅用于 smoke，不属于正式实验配置）
+# 只覆盖设备(沙箱无 CUDA)与轮数；其余沿用 config/config_default.yaml
+# 当前默认值: CIFAR10 / AlexCifarNet / 10 客户端 / barrier=true / checkpoint=false
+system:
+  device: "cpu"
+  num_round: 10
+  sim_time_limit: 30       # 以仿真时间截止, 避免快客户端空转等待慢客户端
+
+# 仅测试提速: 缩短驻留期，使 10 轮内必然出现扩张事件（正式默认值见 config_prunegrow.yaml）
+prunegrow:
+  D_min: 2
+  D_max: 5
+
+# 仅测试提速: 关闭逐客户端/事件队列日志落盘（RecordLog 不受影响）
+logging:
+  client_log: true
+  event_queue_log: false

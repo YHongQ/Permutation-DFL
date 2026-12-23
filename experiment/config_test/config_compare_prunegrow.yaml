@@ -1,0 +1,21 @@
+# PruneGrow GPU 对照配置（config_test/）
+# 两组实验除 --method-name 外完全一致：none vs prunegrow。
+# 其余参数沿用 config/config_default.yaml 与 config/config_prunegrow.yaml。
+experiment:
+  shared_init: true          # 坐标继承/掩码对齐的前提；正式实验也应显式开启
+
+analysis:
+  barrier: false             # 本轮只比较时间-准确率与扩张事件，关闭 barrier 省时
+
+client:
+  batch_size: 128            # 与旧 GPU 实验保持一致
+
+system:
+  device: "cuda:1"           # 必须使用 GPU；CPU 口径与旧结果不可比且过慢
+  num_round: 80000
+  sim_time_limit: 600        # 覆盖旧 none 达到 0.5 的 t≈473，留出比较余量
+  record_train_finish_interval: 3
+
+logging:
+  client_log: true           # 保留 ClientLog，用于统计扩张次数与来源
+  event_queue_log: false

@@ -9,7 +9,7 @@
 # test_mode=true: 跳过数据加载与实际训练/测试, 仅驱动事件流/信箱/链路逻辑
 # 运行: python run_checkpoint_verify.py
 #   (内部等价于分阶段执行:
-#    python run_experiment.py --config config/config_checkpoint_verify.yaml \
+#    python run_experiment.py --config config_test/config_checkpoint_verify.yaml \
 #        --result-dir results/checkpoint_verify --checkpoint-interval 1
 #    python run_experiment.py --result-dir results/checkpoint_verify --resume)
 

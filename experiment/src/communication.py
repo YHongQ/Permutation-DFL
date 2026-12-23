@@ -52,6 +52,9 @@ class NeighborInfo:
     # SVD 方法: 发送的因子 dict (接收后落盘并置 None), 以及落盘路径
     svd_factors: Optional[dict] = field(compare=False, default=None)
     svd_factor_path: str = ""
+    # PruneGrow 方法: 发送端当前等级与达到该等级的通信轮 (用于交集切片/继承门槛)
+    prunegrow_level: Optional[int] = field(compare=False, default=None)
+    prunegrow_level_since_round: Optional[int] = field(compare=False, default=None)
 
     def __post_init__(self):
         if self.data_num <= 0:
@@ -69,6 +72,8 @@ class NeighborInfo:
             "prototypes": (self.prototypes.cpu() if self.prototypes is not None else None),
             "subset_num": self.subset_num,
             "svd_factor_path": self.svd_factor_path,
+            "prunegrow_level": self.prunegrow_level,
+            "prunegrow_level_since_round": self.prunegrow_level_since_round,
         }
 
     @classmethod
@@ -83,6 +88,11 @@ class NeighborInfo:
             prototypes=state.get("prototypes"),
             subset_num=state.get("subset_num"),
             svd_factor_path=str(state.get("svd_factor_path", "")),
+            prunegrow_level=(int(state["prunegrow_level"])
+                             if state.get("prunegrow_level") is not None else None),
+            prunegrow_level_since_round=(
+                int(state["prunegrow_level_since_round"])
+                if state.get("prunegrow_level_since_round") is not None else None),
         )
         return info
 

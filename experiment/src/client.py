@@ -30,9 +30,18 @@ from src.time_estimator import (
 )
 from src.utils import Set_ClientName, assign_dataset
 from src.fedpfn import apply_gradient_mask
+from src.prunegrow import (
+    PruneGrowConfig, Ladder, build_branch_masks, make_preseed_entries,
+    masks_to_device, nontrivial_slice_dim, output_col_slice, plan_expansion,
+    apply_expansion, ramp_entry_gain, scan_layer_specs,
+)
 from src.svd import (average_factors, decompose_state_dict, factors_byte_size,
                      factors_to_model, factors_to_state_dict)
-from typing import List, Optional, Tuple
+from src.dgsr import (
+    DGSRConfig, D_REF, build_probe, build_reset_plan, derive_seed,
+    activation_changes, sensitive_units, count_by_layer, reset_unit,
+)
+from typing import Dict, List, Optional, Tuple
 from src.logger import get_null_logger
 
 
@@ -90,6 +99,36 @@ class AsyncDFLClient:
         self._svd_enabled = bool(svd_node.get("enabled", False))
         self._svd_cfg: Optional[dict] = svd_node.get("params") if self._svd_enabled else None
         self._last_svd_time = 0.0
+
+        # PruneGrow（阶梯扩张 DFL）: 共享通道组掩码 + 本地损失平台触发扩张 +
+        # 邻居继承补参。首版仅 dfedavg; 掩码不进 state_dict、不改仿真时间。
+        pg_node = config.get("prunegrow") or {}
+        self._prunegrow_enabled = bool(pg_node.get("enabled", False))
+        self._prunegrow_cfg: Optional[dict] = (
+            pg_node.get("params") if self._prunegrow_enabled else None)
+        self._prunegrow_ladder: Optional[Ladder] = None
+        self._prunegrow_level = 0
+        self._prunegrow_level_since_round = 0
+        self._prunegrow_t_level = 0        # 本级驻留轮数
+        self._prunegrow_ema: List[float] = []
+        self._prunegrow_flat_windows = 0
+        self._prunegrow_preseed: List[dict] = []
+        self._prunegrow_prov: Dict[tuple, str] = {}
+        self._prunegrow_ramp: List[dict] = []
+        self._prunegrow_mask: Optional[dict] = None
+
+        # DGSR（偏差引导的种子化重置）: 聚合后前向诊断 -> 定向分支种子化重置.
+        # 只改本地参数与日志, 不进 state_dict/通信消息/仿真时间.
+        dgsr_node = config.get("dgsr") or {}
+        self._dgsr_enabled = bool(dgsr_node.get("enabled", False))
+        self._dgsr_cfg: Optional[dict] = (
+            dgsr_node.get("params") if self._dgsr_enabled else None)
+        self._dgsr_plan = None            # 神经元清单 (结构确定, 无需断点序列化)
+        self._dgsr_probe = None           # 本地一批探针 (确定性重建, 无需序列化)
+        self._dgsr_initial_ratio = 0.0    # 按邻居分布偏差调整后的初始重置比例
+        self._dgsr_dk = 0.0               # 本地与邻居标签分布的 TV 距离
+        self._dgsr_base_seed = 0          # 共享基准种子 (system.i_seed)
+        self._dgsr_neighbor_ids: List[int] = []
 
         # 独立 init_seed（DFL 标准设定: 各客户端初始权重不同）
         if init_seed is not None:
@@ -584,6 +623,245 @@ class AsyncDFLClient:
             active = mask_dict
         self._fedpfn_active_mask_for_batch = active
         return active
+
+    # ---------- PruneGrow（阶梯扩张 DFL）----------
+    def set_prunegrow_config(self, cfg: dict, enabled: bool, trainset_size: int = None):
+        """按本地数据量设定初始等级并构造共享阶梯/通道组梯度掩码。
+
+        掩码只作用在 .grad 与聚合坐标上，不进 state_dict、不改模型结构，
+        训练/通信仿真时间计算完全保持原样。
+        """
+        self._prunegrow_enabled = bool(enabled)
+        self._prunegrow_cfg = cfg if enabled else None
+        if not enabled:
+            self._prunegrow_ladder = None
+            self._prunegrow_mask = None
+            return
+
+        pc = PruneGrowConfig.from_dict(cfg)
+        specs = scan_layer_specs(self._model, pc.g)
+        ladder = Ladder(pc, specs, self._i_seed)
+        n_k = int(trainset_size if trainset_size is not None
+                  else (self._trainsetSize if self._trainsetSize else pc.n_lo))
+        level = ladder.initial_level(n_k)
+        self._prunegrow_ladder = ladder
+        self._prunegrow_level = level
+        self._prunegrow_level_since_round = int(self._communication_round)
+        self._prunegrow_t_level = 0
+        self._prunegrow_ema = []
+        self._prunegrow_flat_windows = 0
+        self._prunegrow_preseed = []
+        self._prunegrow_prov = {}
+        self._prunegrow_ramp = []
+        self._prunegrow_refresh_mask()
+
+        # 未激活分支的出边先按 gamma_0 压低；这些分支尚未进入训练/聚合，
+        # 因此不注册 ramp。ramp 只在分支真正扩张（apply_expansion）时开始，
+        # 避免 T_ramp=1 时第一轮就把所有未来分支恢复到 1。
+        params = {n: p for n, p in self._model.named_parameters()}
+        for i, spec in enumerate(ladder.specs):
+            if not spec.participating:
+                continue
+            active = ladder.active_groups(i, level)
+            for gi in range(spec.M):
+                if gi in active:
+                    continue
+                col = output_col_slice(ladder.specs, i, gi, int(pc.g))
+                if col is None:
+                    continue
+                key, sl = col
+                p = params.get(key)
+                if p is None:
+                    continue
+                with torch.no_grad():
+                    p[sl].mul_(float(pc.gamma_0))
+        self.logger.info(
+            f"PruneGrow 已启用 | n_k={n_k} | 初始等级={level}/{pc.L} | "
+            f"alpha_l={[round(a, 4) for a in ladder.alphas]} | "
+            f"W_k={ladder.window_for(n_k)} | 分支组 g={pc.g} | "
+            f"配置: {pc.describe()}",
+            extra={"tag": "PruneGrow配置"},
+        )
+
+    def _prunegrow_refresh_mask(self):
+        if self._prunegrow_ladder is None:
+            self._prunegrow_mask = None
+            return
+        masks = build_branch_masks(self._model, self._prunegrow_ladder,
+                                   self._prunegrow_level)
+        self._prunegrow_mask = masks_to_device(masks, self._device)
+
+    def get_prunegrow_level(self) -> Optional[int]:
+        return int(self._prunegrow_level) if self._prunegrow_enabled else None
+
+    def get_prunegrow_level_since_round(self) -> Optional[int]:
+        return (int(self._prunegrow_level_since_round)
+                if self._prunegrow_enabled else None)
+
+    def _prunegrow_cap_preseed(self):
+        """每个 (层, 分支) 最多保留 4 个来源，避免缓冲无限增长。"""
+        buckets: Dict[tuple, List[dict]] = {}
+        for e in self._prunegrow_preseed:
+            buckets.setdefault((e["spec_idx"], e["group"]), []).append(e)
+        kept = []
+        for key, entries in buckets.items():
+            entries.sort(key=lambda x: int(x["iter"]), reverse=True)
+            kept.extend(entries[:4])
+        self._prunegrow_preseed = kept
+
+    def _prunegrow_expand(self, target_level: int):
+        ladder, pc = self._prunegrow_ladder, PruneGrowConfig.from_dict(self._prunegrow_cfg)
+        seed = int(self._i_seed + 7919 * self._communication_round)
+        plan = plan_expansion(self._model, ladder, target_level,
+                              self._prunegrow_preseed, seed)
+        ramp_new = apply_expansion(self._model, ladder, target_level, plan)
+        self._prunegrow_ramp.extend(ramp_new)
+        for item in plan:
+            self._prunegrow_prov[(item["spec_idx"], item["group"])] = item["prov"]
+        new_groups = {(i, g) for i, g in ladder.new_groups(target_level)}
+        self._prunegrow_preseed = [
+            e for e in self._prunegrow_preseed
+            if (e["spec_idx"], e["group"]) not in new_groups]
+        self._prunegrow_level = target_level
+        self._prunegrow_level_since_round = int(self._communication_round)
+        self._prunegrow_t_level = 0
+        self._prunegrow_flat_windows = 0
+        self._prunegrow_refresh_mask()
+        counts = {}
+        for item in plan:
+            counts[item["prov"]] = counts.get(item["prov"], 0) + 1
+        self.logger.info(
+            f"[PruneGrow] 扩张到等级 {target_level}/{pc.L} | 新增分支={len(plan)} | "
+            f"来源={counts} | round={self._communication_round}",
+            extra={"tag": "PruneGrow扩张"},
+        )
+
+    def _prunegrow_on_train_end(self, avg_loss: float):
+        """训练后更新 EMA / 驻留计数，判定扩张并推进渐进入场。"""
+        if not self._prunegrow_enabled or self._prunegrow_ladder is None:
+            return
+        pc = PruneGrowConfig.from_dict(self._prunegrow_cfg)
+        loss = float(avg_loss)
+        beta = float(pc.beta)
+        if not self._prunegrow_ema:
+            self._prunegrow_ema.append(loss)
+        else:
+            self._prunegrow_ema.append((1.0 - beta) * self._prunegrow_ema[-1] + beta * loss)
+        self._prunegrow_t_level += 1
+
+        W = self._prunegrow_ladder.window_for(self._trainsetSize or pc.n_lo)
+        if len(self._prunegrow_ema) > W + 1:
+            self._prunegrow_ema = self._prunegrow_ema[-(W + 1):]
+        if len(self._prunegrow_ema) > W:
+            prev = self._prunegrow_ema[-1 - W]
+            delta = (prev - self._prunegrow_ema[-1]) / max(prev, float(pc.epsilon))
+            self._prunegrow_flat_windows = (self._prunegrow_flat_windows + 1
+                                           if delta < float(pc.eps_p) else 0)
+            t = self._prunegrow_t_level
+            plateau = (self._prunegrow_flat_windows >= 2 and t >= int(pc.D_min))
+            forced = t >= int(pc.D_max)
+            if (plateau or forced) and self._prunegrow_level < int(pc.L):
+                self._prunegrow_expand(self._prunegrow_level + 1)
+
+        # 入场增益按轮推进（T_ramp=1 时一轮到 1）
+        self._prunegrow_ramp = ramp_entry_gain(self._model, pc, self._prunegrow_ramp)
+
+    def prunegrow_aggregate(self):
+        """等级感知的 DFedAvg 聚合 + 预播种。
+
+        每个坐标按实际贡献邻居集合归一化；慢客户端在全部本地支持集上聚合，
+        快客户端只在 S_min(l_k,l_j) 上聚合，多出分支保持本地值。
+        """
+        if not self._prunegrow_enabled or self._prunegrow_ladder is None:
+            return self.dfed_avg()
+
+        valid = self.mailbox.get_valid_neighbor_info(self._start_time)
+        before = len(valid)
+        valid = [nb for nb in valid if nb.model_path and os.path.exists(nb.model_path)]
+        if before != len(valid):
+            self.logger.warning(
+                f"PruneGrow: 跳过 {before - len(valid)} 个模型文件缺失的邻居 (视为丢包)",
+                extra={"tag": "PruneGrow聚合"},
+            )
+        if not valid:
+            self.logger.info("PruneGrow: 无有效邻居模型, 仅用本地模型",
+                             extra={"tag": "PruneGrow聚合"})
+            return valid
+
+        ladder = self._prunegrow_ladder
+        self._model.to(self._device)
+        local_state = self._model.state_dict()
+        local_mask = self._prunegrow_mask or masks_to_device(
+            build_branch_masks(self._model, ladder, self._prunegrow_level), self._device)
+        if self._aggregation_weight == "subset":
+            w_local = float(self.get_real_trainset_size())
+        else:
+            w_local = float(self._trainsetSize)
+
+        neighbor_states = []
+        try:
+            for nb in valid:
+                m = nb.load_model().to(self._device)
+                nb_level = getattr(nb, "prunegrow_level", None)
+                if nb_level is None:
+                    nb_level = self._prunegrow_level
+                nb_level = int(nb_level)
+                nb_mask = masks_to_device(
+                    build_branch_masks(m, ladder, nb_level), self._device)
+                if self._aggregation_weight == "subset" and nb.subset_num is not None:
+                    w_nb = float(nb.subset_num)
+                else:
+                    w_nb = float(nb.data_num)
+                neighbor_states.append((m, m.state_dict(), nb_mask, nb, w_nb, nb_level))
+
+            agg_state = {}
+            for key, local_val in local_state.items():
+                lm = local_mask.get(key)
+                if lm is None:
+                    agg_state[key] = local_val.clone()
+                    continue
+                lv = local_val.float().to(self._device)
+                num = lv * lm * w_local
+                den = lm * w_local
+                for _, nb_state, nm, _, w_nb, _ in neighbor_states:
+                    nm_k = nm.get(key)
+                    if nm_k is None:
+                        continue
+                    common = lm * nm_k
+                    num = num + nb_state[key].float().to(self._device) * common * w_nb
+                    den = den + common * w_nb
+                agg_state[key] = torch.where(den > 0, num / den.clamp_min(1e-12), lv)
+
+            # 预播种: 高阶邻居的下一级新分支参数（含下一层输入列）写入 D_k
+            if self._prunegrow_level < int(ladder.cfg.L):
+                target = self._prunegrow_level + 1
+                for m, _, _, nb, _, nb_level in neighbor_states:
+                    if nb_level <= self._prunegrow_level:
+                        continue
+                    since = getattr(nb, "prunegrow_level_since_round", None)
+                    iters = max(0, int(nb.comm_round) - int(since if since is not None else nb.comm_round))
+                    self._prunegrow_preseed.extend(make_preseed_entries(
+                        m, ladder, target, int(nb.sender_id), int(nb.data_num), iters))
+                self._prunegrow_cap_preseed()
+
+            with torch.no_grad():
+                for key, val in agg_state.items():
+                    local_state[key].copy_(val.to(device=local_state[key].device,
+                                                  dtype=local_state[key].dtype))
+            self.logger.info(
+                f"PruneGrow 聚合完成 | 等级={self._prunegrow_level} | "
+                f"邻居={len(valid)} | 预播种条目={len(self._prunegrow_preseed)}",
+                extra={"tag": "PruneGrow聚合"},
+            )
+        finally:
+            for m, _, _, nb, _, _ in neighbor_states:
+                m.cpu()
+            if self._device.type == "cuda":
+                torch.cuda.empty_cache()
+            for nb in valid:
+                nb.release_model()
+
+        return valid
 
     def set_dimat_config(self, dimat_cfg: dict, enabled: bool):
         """设置 DIMAT 配置 (可选, 由 config 的 dimat 段自动注入, carry 亦可显式调用).
@@ -1518,6 +1796,8 @@ class AsyncDFLClient:
                 num_workers=0)
             for ep in range(local_epochs):
                 active_mask = self._fedpfn_active_mask(ep, local_epochs)
+                if self._prunegrow_enabled and self._prunegrow_mask is not None:
+                    active_mask = self._prunegrow_mask
                 for real_x, real_y in loader:
                     # BatchNorm 训练模式要求每通道 >1 个值: 跳过不足 2 样本的尾批
                     # (子集大小 D(t) 满足 D≡1 (mod batch_size) 时尾批恰为 1 样本;
@@ -1548,6 +1828,8 @@ class AsyncDFLClient:
             )
             for ep in range(local_epochs):
                 active_mask = self._fedpfn_active_mask(ep, local_epochs)
+                if self._prunegrow_enabled and self._prunegrow_mask is not None:
+                    active_mask = self._prunegrow_mask
                 for x, y in loader:
                     x, y = x.to(self._device), y.to(self._device)
                     # BatchNorm 训练模式要求每通道 >1 个值: 跳过不足 2 样本的尾批
@@ -1573,6 +1855,10 @@ class AsyncDFLClient:
 
         avg = float(np.mean(epoch_losses)) if epoch_losses else 0.0
         self._round_loss.append(avg)
+
+        # PruneGrow: 损失 EMA + 平台判定 + 扩张 + 渐进入场（在模型移回 CPU 前完成；
+        # 不触碰训练时间估算，只改变哪些梯度/坐标被更新）
+        self._prunegrow_on_train_end(avg)
 
         # 子集动态配比日程: 本轮完成了一次真实本地训练, 日程轮次 +1.
         # (v_i(k)=0 的跳过轮已在函数前部早退, 不会到达此处; 非 DSpodFL
@@ -1946,6 +2232,149 @@ class AsyncDFLClient:
         )
         return valid_neighbors
 
+    # ---------- DGSR：聚合后按激活变化重置敏感神经元 ----------
+    def set_dgsr_config(self, cfg: dict, enabled: bool,
+                        class_distribution=None, neighbor_ids=None,
+                        base_seed: int = 0):
+        """按邻居分布偏差确定该客户端的初始重置比例，并扫描可重置神经元。
+
+        偏差越大，初始比例越接近 reset_ratio_max；偏差为 0 则初始比例为 0。
+        这里只定"最多重置多少"，不指定重置哪一层 —— 由前向激活变化决定。
+        """
+        self._dgsr_enabled = bool(enabled)
+        self._dgsr_cfg = cfg if enabled else None
+        if not enabled:
+            self._dgsr_plan = None
+            self._dgsr_probe = None
+            return
+
+        dc = DGSRConfig.from_dict(cfg)
+        self._dgsr_base_seed = int(base_seed)
+        self._dgsr_neighbor_ids = [int(j) for j in (neighbor_ids or [])]
+        self._dgsr_probe = None
+
+        if class_distribution is None:
+            self._dgsr_dk = float(D_REF)  # 无分布信息时取满初始比例
+        else:
+            dist = np.asarray(class_distribution, dtype=np.float64)
+            if dist.ndim != 2 or int(self._client_id) >= dist.shape[0]:
+                self._dgsr_dk = float(D_REF)
+            else:
+                p = dist[int(self._client_id)].copy()
+                p_sum = float(p.sum())
+                p = p / p_sum if p_sum > 0 else np.ones_like(p) / max(1, p.size)
+                neighbor_hists = [dist[j] for j in self._dgsr_neighbor_ids
+                                  if 0 <= j < dist.shape[0]]
+                if neighbor_hists:
+                    p_bar = np.mean(np.stack(neighbor_hists), axis=0)
+                    bar_sum = float(p_bar.sum())
+                    p_bar = p_bar / bar_sum if bar_sum > 0 else np.ones_like(p_bar) / max(1, p_bar.size)
+                    self._dgsr_dk = float(0.5 * np.abs(p - p_bar).sum())
+                else:
+                    self._dgsr_dk = float(D_REF)
+
+        self._dgsr_initial_ratio = dc.initial_ratio(self._dgsr_dk)
+        self._dgsr_plan = build_reset_plan(self._model)
+        self.logger.info(
+            f"DGSR 已启用 | 邻居={self._dgsr_neighbor_ids} | "
+            f"分布偏差={self._dgsr_dk:.4f} | "
+            f"初始重置比例={self._dgsr_initial_ratio:.4f} "
+            f"(上限={dc.reset_ratio_max}) | 设置: {dc.describe()}",
+            extra={"tag": "DGSR设置"},
+        )
+
+    def dgsr_aggregate(self):
+        """先做 DFedAvg 聚合，再按本地一批前向的激活变化重置敏感神经元。
+
+        不动事件队列、训练时间估算、通信轮次、陈旧度与消息格式。
+        """
+        if not self._dgsr_enabled or self._dgsr_cfg is None or self._dgsr_plan is None:
+            return self.dfed_avg()
+
+        dc = DGSRConfig.from_dict(self._dgsr_cfg)
+        plan = self._dgsr_plan
+        round_idx = int(self._communication_round)
+        decay = dc.decay_factor(round_idx)  # 前期快、后期慢
+        budget_ratio = self._dgsr_initial_ratio * decay
+        budget_params = budget_ratio * float(plan.total_params)
+
+        pre_state = {k: v.detach().clone() for k, v in self._model.state_dict().items()}
+        valid_neighbors = self.dfed_avg()
+        if not valid_neighbors:
+            self.logger.info(
+                f"DGSR | 轮次={round_idx} | 无有效邻居，本轮未聚合，跳过 | "
+                f"预算比例={budget_ratio:.4f} | 种子轮次={round_idx}",
+                extra={"tag": "DGSR"},
+            )
+            del pre_state
+            return valid_neighbors
+
+        pre_model = None
+        try:
+            pre_model = init_model(
+                self._model_name, self._num_class, self._image_channel,
+                image_dim=self._image_dim, pan_cfg=self._pan_cfg)
+            pre_model.to(self._device)
+            pre_model.load_state_dict(pre_state)
+
+            # 取本地一批样本做一次前向，比较聚合前后各神经元的激活变化
+            x, _ = build_probe(self, dc, self._num_class)
+            changes = activation_changes(
+                pre_model, self._model, x, plan, dc, self._device)
+            sensitive = sensitive_units(changes, dc.sensitive_threshold)
+
+            # 按变化从大到小重置，总量不超过本轮预算（实际用量常低于预算）
+            unit_by_key = {(u.layer_idx, u.unit_idx): u for u in plan.all_units()}
+            selected: List = []
+            used_params = 0.0
+            for key, _change in sensitive:
+                unit = unit_by_key.get(key)
+                if unit is None or used_params + unit.in_cost > budget_params:
+                    continue
+                seed = derive_seed(
+                    self._dgsr_base_seed, round_idx, unit.layer_idx, unit.unit_idx)
+                reset_unit(self._model, unit, seed)
+                selected.append(unit)
+                used_params += unit.in_cost
+
+            if self._optimizer is not None:
+                self._optimizer.state.clear()
+
+            # 逐层日志：每层多少神经元、其中敏感多少、本轮重置多少
+            sensitive_by_layer: Dict[int, int] = {}
+            for key, _ in sensitive:
+                sensitive_by_layer[key[0]] = sensitive_by_layer.get(key[0], 0) + 1
+            reset_by_layer = count_by_layer(selected)
+            for layer in plan.layers:
+                self.logger.info(
+                    f"DGSR 逐层 | 轮次={round_idx} | 层={layer.layer_name} | "
+                    f"神经元数={layer.n_units} | 敏感={sensitive_by_layer.get(layer.layer_idx, 0)} | "
+                    f"本轮重置={reset_by_layer.get(layer.layer_idx, 0)} | "
+                    f"单个入边参数={layer.units[0].in_cost}",
+                    extra={"tag": "DGSR"},
+                )
+            used_ratio = used_params / float(plan.total_params) if plan.total_params > 0 else 0.0
+            used_of_budget = used_params / budget_params if budget_params > 0 else 0.0
+            self.logger.info(
+                f"DGSR | 轮次={round_idx} | R_Sub={dc.r_sub} | "
+                f"初始比例={self._dgsr_initial_ratio:.4f}(上限={dc.reset_ratio_max}) | "
+                f"衰减系数={decay:.4f}(t={round_idx}/{dc.r_sub}, 指数={dc.decay_power}) | "
+                f"本轮预算比例={budget_ratio:.6f}({budget_params:.0f}参数) | "
+                f"敏感神经元={len(sensitive)} 实际重置={len(selected)} | "
+                f"实际比例={used_ratio:.6f}({used_params:.0f}参数, 占预算={used_of_budget:.3f}) | "
+                f"种子轮次={round_idx}",
+                extra={"tag": "DGSR"},
+            )
+        finally:
+            if pre_model is not None:
+                pre_model.cpu()
+                del pre_model
+            del pre_state
+            if self._device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        return valid_neighbors
+
     def update_communication_round(self):
         self._communication_round += 1
         self._round_time.append(self._start_time)
@@ -2013,6 +2442,25 @@ class AsyncDFLClient:
             "local_train_rounds": self._local_train_rounds,
             "cached_neighbor_protos": [p.cpu() for p in self._cached_neighbor_protos],
             "cached_data_sizes": list(self._cached_data_sizes),
+            "prunegrow": ({
+                "level": int(self._prunegrow_level),
+                "level_since_round": int(self._prunegrow_level_since_round),
+                "t_level": int(self._prunegrow_t_level),
+                "ema": list(self._prunegrow_ema),
+                "flat_windows": int(self._prunegrow_flat_windows),
+                "preseed": [
+                    {**{k: v for k, v in e.items() if k != "tensors"},
+                     "tensors": [[kr[0], kr[1], t.cpu()]
+                                 for kr, t in e["tensors"].items()]}
+                    for e in self._prunegrow_preseed],
+                "prov": [[int(i), int(g), p]
+                         for (i, g), p in self._prunegrow_prov.items()],
+                "ramp": [dict(item) for item in self._prunegrow_ramp],
+            } if self._prunegrow_enabled else None),
+            "dgsr": ({
+                "initial_ratio": float(self._dgsr_initial_ratio),
+                "dk": float(self._dgsr_dk),
+            } if self._dgsr_enabled else None),
             "dspodfl": dspodfl_state,
             "mailbox": (self.mailbox.get_state(
                 path_map=self.mailbox.snapshot_into(mailbox_snapshot_dir))
@@ -2068,6 +2516,32 @@ class AsyncDFLClient:
         self._local_train_rounds = int(state.get("local_train_rounds", 0))
         self._cached_neighbor_protos = list(state.get("cached_neighbor_protos", []))
         self._cached_data_sizes = list(state.get("cached_data_sizes", []))
+
+        # --- PruneGrow 状态（等级/平台判定/预播种/入场增益）---
+        pg = state.get("prunegrow")
+        if pg is not None and self._prunegrow_enabled and self._prunegrow_ladder is not None:
+            self._prunegrow_level = int(pg["level"])
+            self._prunegrow_level_since_round = int(pg.get("level_since_round", 0))
+            self._prunegrow_t_level = int(pg.get("t_level", 0))
+            self._prunegrow_ema = [float(x) for x in pg.get("ema", [])]
+            self._prunegrow_flat_windows = int(pg.get("flat_windows", 0))
+            self._prunegrow_preseed = []
+            for e in pg.get("preseed", []):
+                entry = {k: v for k, v in e.items() if k != "tensors"}
+                entry["tensors"] = {(str(k), str(r)): t.cpu()
+                                    for k, r, t in e.get("tensors", [])}
+                self._prunegrow_preseed.append(entry)
+            self._prunegrow_prov = {(int(i), int(g)): str(p)
+                                    for i, g, p in pg.get("prov", [])}
+            self._prunegrow_ramp = [dict(x) for x in pg.get("ramp", [])]
+            self._prunegrow_refresh_mask()
+
+        # --- DGSR: 初始比例与分布偏差（探针/神经元清单确定性重建, 无需序列化）---
+        dg = state.get("dgsr")
+        if dg is not None and self._dgsr_enabled:
+            self._dgsr_initial_ratio = float(
+                dg.get("initial_ratio", self._dgsr_initial_ratio))
+            self._dgsr_dk = float(dg.get("dk", self._dgsr_dk))
 
         # --- DSpodFL 偶发性采样流与激活状态 ---
         ds = state.get("dspodfl")

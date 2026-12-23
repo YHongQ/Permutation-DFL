@@ -53,7 +53,7 @@ from src.utils import MakeOutDir
 
 
 def _method_name_arg(value: str) -> str:
-    """argparse 类型校验: method-name 仅接受 none/pan/subset/dimat/tna/svd
+    """argparse 类型校验: method-name 仅接受 none/pan/subset/dimat/tna/svd/prunegrow
     (大小写不敏感)."""
     name = str(value).strip().lower()
     if name not in VALID_METHOD_NAMES:
@@ -64,7 +64,9 @@ def _method_name_arg(value: str) -> str:
             f"  - subset: 子集构造\n"
             f"  - dimat : DIMAT 去中心化迭代合并-训练 (宿主算法仅 dfedavg/dsgd)\n"
             f"  - tna   : 固定神经元锚点 (TNA-PFN, 已实现)\n"
-            f"  - svd   : 30% 截断 SVD 低秩分解 (训练后分解/传输因子, 聚合端还原)"
+            f"  - svd   : 30% 截断 SVD 低秩分解 (训练后分解/传输因子, 聚合端还原)\n"
+            f"  - prunegrow: 阶梯扩张 DFL (通道组掩码 + 邻居继承, 仅 dfedavg)\n"
+            f"  - dgsr   : 聚合后按激活变化重置敏感神经元 (仅 dfedavg)"
         )
     return name
 
@@ -97,9 +99,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "(覆盖 system.record_train_finish_interval)")
     parser.add_argument("--method-name", "--method_name", dest="method_name",
                         type=_method_name_arg, default=None,
-                        help="方法层: none/pan/subset/dimat/tna/svd (覆盖 method.name; "
-                             "dimat 宿主算法仅 dfedavg/dsgd; "
-                             "tna 与 svd 均已实现)")
+                        help="方法层: none/pan/subset/dimat/tna/svd/prunegrow/dgsr "
+                             "(覆盖 method.name; dimat 宿主算法仅 dfedavg/dsgd; "
+                             "prunegrow/dgsr 仅 dfedavg; tna/svd 均已实现)")
     parser.add_argument("--algorithm", type=str, default=None,
                         help="聚合算法: dfedavg/dfedsam/dspodfl/dsgd (覆盖 algorithm)")
     # --- 训练超参数覆盖 (client 段与 system.num_round) ---

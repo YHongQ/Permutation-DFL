@@ -29,7 +29,7 @@ EXPERIMENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 def _build_config() -> dict:
     """基于验证配置构建短配置 (3 轮, 手动控制保存时机)."""
     default_path = os.path.join(EXPERIMENT_DIR, "config", "config_default.yaml")
-    override_path = os.path.join(EXPERIMENT_DIR, "config",
+    override_path = os.path.join(EXPERIMENT_DIR, "config_test",
                                  "config_checkpoint_verify.yaml")
     config = load_config(default_path, override_path)
     config["system"]["num_round"] = 3

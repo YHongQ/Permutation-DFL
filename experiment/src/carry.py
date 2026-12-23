@@ -353,6 +353,43 @@ class AsyncDFLSimulator:
                 extra={"tag": "算法选择"},
             )
 
+        # PruneGrow（阶梯扩张 DFL）: 首版仅 dfedavg, 细节参数随结果导出
+        self._prunegrow_enabled = bool(
+            self.config.get("prunegrow", {}).get("enabled", False))
+        self._prunegrow_cfg = (self.config.get("prunegrow", {}).get("params")
+                               if self._prunegrow_enabled else None)
+        if self._prunegrow_enabled and self._prunegrow_cfg is not None:
+            from src.prunegrow import PruneGrowConfig
+            pg_out = os.path.join(self.result_dir, "config_prunegrow.yaml")
+            PruneGrowConfig.from_dict(self._prunegrow_cfg).save_yaml(pg_out)
+            self.carry_logger.info(
+                f"方法: PruneGrow 阶梯扩张 DFL | "
+                f"alpha=[{self._prunegrow_cfg.get('alpha_min')},"
+                f"{self._prunegrow_cfg.get('alpha_max')}] | "
+                f"L={self._prunegrow_cfg.get('L')} g={self._prunegrow_cfg.get('g')} | "
+                f"宿主算法=dfedavg | 模拟时间不变 | 配置已输出到 {pg_out}",
+                extra={"tag": "算法选择"},
+            )
+
+        # DGSR（偏差引导的种子化重置）: 仅 dfedavg; 细节参数随结果导出.
+        # 诊断/重置只改本地参数与日志, 不触碰事件队列/仿真时间/陈旧度判定.
+        self._dgsr_enabled = bool(
+            self.config.get("dgsr", {}).get("enabled", False))
+        self._dgsr_cfg = (self.config.get("dgsr", {}).get("params")
+                          if self._dgsr_enabled else None)
+        if self._dgsr_enabled and self._dgsr_cfg is not None:
+            from src.dgsr import DGSRConfig
+            dg_out = os.path.join(self.result_dir, "config_dgsr.yaml")
+            DGSRConfig.from_dict(self._dgsr_cfg).save_yaml(dg_out)
+            self.carry_logger.info(
+                f"方法: DGSR 聚合后按激活变化重置敏感神经元 | "
+                f"R_Sub={self._dgsr_cfg.get('r_sub')}轮 | "
+                f"初始比例上限={self._dgsr_cfg.get('reset_ratio_max')} | "
+                f"衰减指数={self._dgsr_cfg.get('decay_power')} | "
+                f"宿主算法=dfedavg | 模拟时间不变 | 配置已输出到 {dg_out}",
+                extra={"tag": "算法选择"},
+            )
+
         # 客户端
         self._init_clients()
         level_dist = {lv: self._client_levels.count(lv) for lv in ["Low", "Medium", "High"]}
@@ -644,6 +681,22 @@ class AsyncDFLSimulator:
                 client.load_testset(self.testset)
             else:
                 client._trainsetSize = int(np.random.randint(500, 2000))
+
+            # DGSR: 注入方法配置 + 全局标签分布矩阵与拓扑邻居集合, 由客户端
+            # 按邻居分布偏差自适应确定初始重置范围 (不改通信字节/仿真时间).
+            if self._dgsr_enabled and self._dgsr_cfg is not None:
+                client.set_dgsr_config(
+                    self._dgsr_cfg, enabled=True,
+                    class_distribution=self.class_distribution,
+                    neighbor_ids=self.cm.get_neighbors(i),
+                    base_seed=self.seed)
+
+            # PruneGrow: 按本客户端真实数据量确定初始等级（test_mode 用模拟量）
+            if self._prunegrow_enabled and self._prunegrow_cfg is not None:
+                n_k = (client._trainsetSize if self.test_mode
+                       else client.get_trainset_size())
+                client.set_prunegrow_config(self._prunegrow_cfg, enabled=True,
+                                            trainset_size=n_k)
 
             self.clients.append(client)
             self.client_loggers.append(setup_client_logger(i, self.result_dir))
@@ -1053,6 +1106,10 @@ class AsyncDFLSimulator:
             # DFedAvg 聚合信箱; svd 方法先对因子加权平均再还原权重
             if self._method == "svd":
                 client.svd_aggregate()
+            elif self._method == "prunegrow":
+                client.prunegrow_aggregate()
+            elif self._method == "dgsr":
+                client.dgsr_aggregate()
             else:
                 client.dfed_avg()
 
@@ -1231,6 +1288,8 @@ class AsyncDFLSimulator:
                             if client_prototypes is not None else None),
                 subset_num=client.get_real_trainset_size(),
                 svd_factors=svd_factors,
+                prunegrow_level=client.get_prunegrow_level(),
+                prunegrow_level_since_round=client.get_prunegrow_level_since_round(),
             )
             self._push_event(Event(
                 time=arrive_time, priority=EventType.MODEL_ARRIVE.value, seq=0,
@@ -1485,6 +1544,8 @@ class AsyncDFLSimulator:
             "dspodfl_cfg": self._dspodfl_cfg if self._dspodfl_enabled else None,
             "svd_enabled": self._svd_enabled,
             "svd_cfg": self._svd_cfg if self._svd_enabled else None,
+            "prunegrow_enabled": self._prunegrow_enabled,
+            "prunegrow_cfg": self._prunegrow_cfg if self._prunegrow_enabled else None,
             "svd_time_stats": self._svd_time_stats(),
             "total_events": self.event_count,
             "event_stats": self.stats,
